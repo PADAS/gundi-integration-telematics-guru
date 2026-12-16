@@ -65,11 +65,11 @@ The standard action runner variables (`GUNDI_API_BASE_URL`, `KEYCLOAK_*`, `REDIS
 
 | Observation field | `pull_assets` (Asset) | `pull_tagged_asset_locations` (TaggedAssetDetailed) |
 |---|---|---|
-| `source` | `code`, or `id` when there is no code | `assetId` |
-| `source_name` | `name` | `name` |
+| `source` | `id` (it never changes, while `code` can be added or edited later) | `assetId` |
+| `source_name` | `name`, or `code` when there is no name | `name` |
 | `recorded_at` | `lastConnectedUtc` | `lastConnected` |
 | `location` | `lastLatitude`, `lastLongitude` | `latitude`, `longitude` |
-| `additional` | `speed_kmh`, `heading`, `in_trip` | `temperature`, `battery_voltage` |
+| `additional` | `code`, `speed_kmh`, `heading`, `in_trip` | `temperature`, `battery_voltage` |
 
 A record with no source, no valid position, or no readable timestamp is skipped and counted in the action's result (`records_skipped`). Timestamps with no offset are read as UTC.
 

@@ -21,9 +21,9 @@ INTEGRATION_ID = "779ff3ab-5589-4f4c-9e0a-ae8d6c9edff0"
 AUTH_DATA = {"username": "ranger", "password": "s3cret"}
 
 
-def asset(code, connected="2026-02-20T10:15:30Z", **extra):
+def asset(asset_id, connected="2026-02-20T10:15:30Z", **extra):
     return {
-        "id": 1, "code": code, "name": f"Vehicle {code}",
+        "id": asset_id, "code": f"TG-{asset_id}", "name": f"Vehicle {asset_id}",
         "lastLatitude": -1.29, "lastLongitude": 36.82, "lastConnectedUtc": connected, **extra,
     }
 
@@ -123,7 +123,7 @@ async def test_auth_raises_when_the_api_is_down(integration, client):
 
 @pytest.mark.asyncio
 async def test_pull_assets_sends_observations_and_stores_state(integration, client, state, send):
-    client.get_assets.return_value = [asset("TG-1"), asset("TG-2"), asset("TG-3", lastLatitude=None)]
+    client.get_assets.return_value = [asset(1), asset(2), asset(3, lastLatitude=None)]
     result = await handlers.action_pull_assets(
         integration=integration, action_config=PullAssetsConfig(organisation_id=7, subject_type=" Vehicle "),
     )
@@ -131,27 +131,27 @@ async def test_pull_assets_sends_observations_and_stores_state(integration, clie
     send.assert_awaited_once()
     sent = send.await_args.kwargs
     assert sent["integration_id"] == INTEGRATION_ID
-    assert [o["source"] for o in sent["observations"]] == ["TG-1", "TG-2"]
+    assert [o["source"] for o in sent["observations"]] == ["1", "2"]
     assert {o["subject_type"] for o in sent["observations"]} == {"vehicle"}
     assert result == {
         "records_fetched": 3, "records_skipped": 1, "observations_unchanged": 0, "observations_sent": 2,
     }
     assert state["pull_assets"]["last_seen"] == {
-        "TG-1": "2026-02-20T10:15:30+00:00", "TG-2": "2026-02-20T10:15:30+00:00",
+        "1": "2026-02-20T10:15:30+00:00", "2": "2026-02-20T10:15:30+00:00",
     }
 
 
 @pytest.mark.asyncio
 async def test_pull_assets_does_not_resend_unchanged_positions(integration, client, state, send):
     config = PullAssetsConfig(organisation_id=7)
-    client.get_assets.return_value = [asset("TG-1"), asset("TG-2")]
+    client.get_assets.return_value = [asset(1), asset(2)]
     await handlers.action_pull_assets(integration=integration, action_config=config)
     send.reset_mock()
 
-    client.get_assets.return_value = [asset("TG-1"), asset("TG-2", connected="2026-02-20T10:30:00Z")]
+    client.get_assets.return_value = [asset(1), asset(2, connected="2026-02-20T10:30:00Z")]
     result = await handlers.action_pull_assets(integration=integration, action_config=config)
 
-    assert [o["source"] for o in send.await_args.kwargs["observations"]] == ["TG-2"]
+    assert [o["source"] for o in send.await_args.kwargs["observations"]] == ["2"]
     assert result["observations_unchanged"] == 1
     assert result["observations_sent"] == 1
 
@@ -159,7 +159,7 @@ async def test_pull_assets_does_not_resend_unchanged_positions(integration, clie
 @pytest.mark.asyncio
 async def test_pull_assets_sends_nothing_when_nothing_changed(integration, client, state, send):
     config = PullAssetsConfig(organisation_id=7)
-    client.get_assets.return_value = [asset("TG-1")]
+    client.get_assets.return_value = [asset(1)]
     await handlers.action_pull_assets(integration=integration, action_config=config)
     send.reset_mock()
     result = await handlers.action_pull_assets(integration=integration, action_config=config)
@@ -172,17 +172,17 @@ async def test_pull_assets_sends_in_batches_and_keeps_state_of_sent_batches(
     integration, client, state, send, mocker,
 ):
     mocker.patch.object(handlers, "OBSERVATION_BATCH_SIZE", 2)
-    client.get_assets.return_value = [asset(f"TG-{i}") for i in range(5)]
+    client.get_assets.return_value = [asset(i) for i in range(5)]
     send.side_effect = [None, RuntimeError("gundi unavailable")]
     with pytest.raises(RuntimeError):
         await handlers.action_pull_assets(integration=integration, action_config=PullAssetsConfig(organisation_id=7))
     assert send.await_count == 2
-    assert set(state["pull_assets"]["last_seen"]) == {"TG-0", "TG-1"}
+    assert set(state["pull_assets"]["last_seen"]) == {"0", "1"}
 
 
 @pytest.mark.asyncio
 async def test_pull_assets_retries_transient_errors(integration, client, state, send):
-    client.get_assets.side_effect = [TelematicsGuruServerError("HTTP 502"), [asset("TG-1")]]
+    client.get_assets.side_effect = [TelematicsGuruServerError("HTTP 502"), [asset(1)]]
     result = await handlers.action_pull_assets(
         integration=integration, action_config=PullAssetsConfig(organisation_id=7),
     )
