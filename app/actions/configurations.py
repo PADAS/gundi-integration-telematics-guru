@@ -16,8 +16,9 @@ from app.services.utils import (
     find_config_for_action,
 )
 
-# Without a subject type EarthRanger makes new subjects rangers; Telematics Guru tracks vehicles.
-DEFAULT_SUBJECT_TYPE = "vehicle"
+# Without a subject type EarthRanger makes new subjects rangers; Telematics Guru tracks vehicles
+# (as Wells Fargo Tracking, CarTrack, iTrackLive and Gestfrota, which default to truck).
+DEFAULT_SUBJECT_TYPE = "truck"
 SUBJECT_TYPE_MAX_LENGTH = 40  # EarthRanger's SubjectSubType.value
 
 
@@ -96,7 +97,7 @@ class PullAssetsConfig(PullActionConfiguration):
         title="Subject subtype",
         max_length=SUBJECT_TYPE_MAX_LENGTH,
         description=(
-            "The EarthRanger subject subtype given to vehicles seen for the first time, for example car or truck. "
+            "The EarthRanger subject subtype given to vehicles seen for the first time, for example car. "
             f"Leave it empty to use {DEFAULT_SUBJECT_TYPE}. Vehicles already in EarthRanger keep their subtype."
         ),
     )

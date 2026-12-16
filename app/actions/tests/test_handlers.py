@@ -127,7 +127,7 @@ def test_password_is_masked():
 
 
 @pytest.mark.parametrize("value,expected", [
-    (None, "vehicle"), ("", "vehicle"), ("  ", "vehicle"), (" Truck ", "truck"),
+    (None, "truck"), ("", "truck"), ("  ", "truck"), (" Car ", "car"),
 ])
 def test_subject_subtype_is_optional_and_lowercase(value, expected):
     assert PullAssetsConfig(subject_type=value).subject_type == expected
@@ -215,7 +215,7 @@ async def test_pull_sends_observations_and_remembers_them(integration, client, s
     sent = send.await_args.kwargs
     assert sent["integration_id"] == INTEGRATION_ID
     assert [o["source"] for o in sent["observations"]] == ["1", "2"]
-    assert sent["observations"][0]["subject_type"] == "vehicle"
+    assert sent["observations"][0]["subject_type"] == "truck"
     assert set(state["no-source"]["last_seen"]) == {"1", "2"}
     assert "run-lock" not in state
     activity.assert_not_awaited()  # nothing to warn about: the completion event is the only log

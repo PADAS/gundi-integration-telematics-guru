@@ -37,7 +37,7 @@ These fields are set in the Gundi Portal.
 | Field | Required | Default | Description |
 |---|---|---|---|
 | `organisation_ids` | No | every organisation the account sees | Telematics Guru organisations to read. The sign-in check lists them with their IDs. |
-| `subject_type` | No | `vehicle` | EarthRanger subject subtype for vehicles seen for the first time. |
+| `subject_type` | No | `truck` | EarthRanger subject subtype for vehicles seen for the first time. |
 
 ## Data mapping
 
