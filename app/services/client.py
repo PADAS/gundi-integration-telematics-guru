@@ -43,9 +43,11 @@ class TelematicsGuruConnectionError(TelematicsGuruError):
 class TelematicsGuruAPIError(TelematicsGuruError):
     """Any other unsuccessful response (HTTP 4xx). A retry will not help."""
 
-    def __init__(self, message: str, status_code: int):
+    def __init__(self, message: str, status_code: int, detail: Optional[str] = None):
         super().__init__(message)
         self.status_code = status_code
+        # The API's own explanation (error_description), when it sends one
+        self.detail = detail
 
 
 # What a caller may retry: the failure is on the provider's side or in transit.
@@ -54,6 +56,15 @@ TRANSIENT_ERRORS = (
     TelematicsGuruServerError,
     TelematicsGuruConnectionError,
 )
+
+
+def _error_description(response: httpx.Response) -> Optional[str]:
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    detail = body.get("error_description") if isinstance(body, dict) else None
+    return detail if isinstance(detail, str) and detail.strip() else None
 
 
 class TelematicsGuruClient:
@@ -112,7 +123,7 @@ class TelematicsGuruClient:
             raise TelematicsGuruRateLimitError(message)
         if status >= 500:
             raise TelematicsGuruServerError(message)
-        raise TelematicsGuruAPIError(message, status_code=status)
+        raise TelematicsGuruAPIError(message, status_code=status, detail=_error_description(response))
 
     async def authenticate(self) -> str:
         """POST /v1/user/authenticate. Returns the bearer token, reusing the
@@ -124,7 +135,15 @@ class TelematicsGuruClient:
         form = {"Username": self._username, "Password": self._password}
         if self._otp:
             form["Otp"] = self._otp
-        response = await self._send("POST", "/v1/user/authenticate", data=form)
+        try:
+            response = await self._send("POST", "/v1/user/authenticate", data=form)
+        except TelematicsGuruAPIError as e:
+            # Wrong credentials come back as HTTP 400 "invalid_credentials"
+            if e.status_code == 400:
+                raise TelematicsGuruAuthError(
+                    e.detail or "Telematics Guru didn't accept the username and password."
+                ) from e
+            raise
         data = response.json()
         token = data.get("access_token") if isinstance(data, dict) else None
         if not token:
