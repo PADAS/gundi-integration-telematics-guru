@@ -169,18 +169,15 @@ class TelematicsGuruClient:
             return response
         if status == 401:
             # A 403 is not this: it means the account can't see an organisation
-            raise TelematicsGuruAuthError(
-                _error_description(response) or "Telematics Guru didn't accept the sign-in token."
-            )
+            raise TelematicsGuruAuthError("Telematics Guru didn't accept the sign-in token.")
         if status == 429:
             raise TelematicsGuruRateLimitError("Telematics Guru asked Gundi to slow down.")
         if status >= 500:
             raise TelematicsGuruServerError("Telematics Guru had a problem on its side.", status_code=status)
-        detail = _error_description(response)
+        # The provider's own text stays out of the message (it could quote what
+        # was sent); it is kept on the exception as `detail` for the code
         raise TelematicsGuruAPIError(
-            f"Telematics Guru refused the request: {detail}" if detail else "Telematics Guru refused the request.",
-            status_code=status,
-            detail=detail,
+            "Telematics Guru refused the request.", status_code=status, detail=_error_description(response),
         )
 
     async def authenticate(self) -> str:
@@ -193,12 +190,10 @@ class TelematicsGuruClient:
         form = {"Username": self._username, "Password": self._password}
         try:
             response = await self._send("POST", "/v1/user/authenticate", data=form)
-        except TelematicsGuruAPIError as e:
+        except (TelematicsGuruAuthError, TelematicsGuruAPIError) as e:
             # Wrong credentials come back as HTTP 400 "invalid_credentials"
-            if e.status_code in (400, 403):
-                raise TelematicsGuruAuthError(
-                    e.detail or "Telematics Guru didn't accept the username and password."
-                ) from e
+            if isinstance(e, TelematicsGuruAuthError) or e.status_code in (400, 403):
+                raise TelematicsGuruAuthError("Telematics Guru didn't accept the username and password.") from e
             raise
         data = _json(response, "a sign-in answer")
         token = data.get("access_token") if isinstance(data, dict) else None

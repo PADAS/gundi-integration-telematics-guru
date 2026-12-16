@@ -89,6 +89,9 @@ def _as_integration_error(error: TelematicsGuruError) -> IntegrationError:
         return IntegrationAuthError(str(error))
     if isinstance(error, TelematicsGuruRateLimitError):
         return IntegrationRateLimitError(str(error), status_code=429)
+    if isinstance(error, TelematicsGuruServerError) and error.status_code in (502, 503, 504):
+        # The service is down or unreachable behind its gateway
+        return IntegrationConnectionError(str(error), status_code=error.status_code)
     if isinstance(error, TelematicsGuruServerError):
         return IntegrationBadResponseError(str(error), status_code=error.status_code)
     if isinstance(error, TelematicsGuruConnectionError):
@@ -155,8 +158,8 @@ async def _organisation_ids(client: TelematicsGuruClient, config: PullAssetsConf
 
 
 async def _fetch_assets(client: TelematicsGuruClient, organisation_ids: List[int]):
-    """Assets from every organisation. One organisation failing doesn't stop
-    the others; a sign-in failure stops all of them, as it would fail them all."""
+    """Assets from every organisation. One organisation failing, even on a
+    token refused midway, doesn't stop or discard the others."""
     semaphore = asyncio.Semaphore(ORGANISATION_CONCURRENCY)
 
     async def one(org_id):
@@ -173,9 +176,6 @@ async def _fetch_assets(client: TelematicsGuruClient, organisation_ids: List[int
     for result in results:
         if isinstance(result, BaseException):
             raise result
-    for _, _, error in results:
-        if isinstance(error, TelematicsGuruAuthError):
-            raise error
     assets, failures = [], {}
     for org_id, org_assets, error in results:
         if error is None:
@@ -194,6 +194,25 @@ def _failure_reason(error: TelematicsGuruError) -> str:
     if _is_hidden_organisation(error):
         return "the account can't see that organisation"
     return str(error).rstrip(".")
+
+
+def _main_failure(failures: Dict[int, TelematicsGuruError]):
+    """The failure that fails the run: one that may pass on a retry first,
+    then a refused sign-in, then the first one."""
+    for kinds in (TRANSIENT_ERRORS, (TelematicsGuruAuthError,)):
+        for org_id, error in failures.items():
+            if isinstance(error, kinds):
+                return org_id, error
+    return next(iter(failures.items()))
+
+
+def _organisation_error(org_id: int, error: TelematicsGuruError) -> IntegrationError:
+    if _is_hidden_organisation(error):
+        return IntegrationConfigurationError(
+            f"Telematics Guru didn't send vehicles for organisation {org_id} because {_failure_reason(error)}.",
+            status_code=error.status_code,
+        )
+    return _as_integration_error(error)
 
 
 async def _warn_about_failures(integration_id: str, failures: Dict[int, TelematicsGuruError], total: int):
@@ -249,18 +268,16 @@ async def _pull_assets(integration_id: str, auth_config: TelematicsGuruAuthConfi
 
     if failures and len(failures) == len(organisation_ids):
         # Nothing came through: fail the run with the reason, so it's retried and shows as an error
-        org_id, error = next(iter(failures.items()))
-        if len(failures) == 1:
-            if _is_hidden_organisation(error):
-                raise IntegrationConfigurationError(
-                    f"Telematics Guru didn't send vehicles for organisation {org_id} because "
-                    f"{_failure_reason(error)}.", status_code=error.status_code,
-                ) from error
-            raise _as_integration_error(error) from error
-        raise IntegrationBadResponseError(
-            f"Telematics Guru didn't send vehicles for any of the {len(failures)} organisations. "
-            f"Organisation {org_id}: {_failure_reason(error)}."
-        ) from error
+        org_id, error = _main_failure(failures)
+        run_error = _organisation_error(org_id, error)
+        if len(failures) > 1:
+            # Same category and HTTP code as the organisation's own error
+            run_error = type(run_error)(
+                f"Telematics Guru didn't send vehicles for any of the {len(failures)} organisations. "
+                f"Organisation {org_id}: {_failure_reason(error)}.",
+                status_code=run_error.status_code,
+            )
+        raise run_error from error
 
     observations, skipped = transform_assets(assets, config.subject_type)
     state = await state_manager.get_state(integration_id=integration_id, action_id=PULL_ASSETS_ACTION_ID)
@@ -297,7 +314,8 @@ async def _pull_assets(integration_id: str, auth_config: TelematicsGuruAuthConfi
     "to Gundi."
 )
 @crontab_schedule("*/2 * * * *")
-@activity_logger(on_start=False)
+# on_error=False: the runner already logs a failed run once
+@activity_logger(on_start=False, on_error=False)
 async def action_pull_assets(integration: Integration, action_config: PullAssetsConfig):
     """Send the latest position of every vehicle in the chosen organisations to Gundi, as Gundi v1 did."""
     integration_id = str(integration.id)

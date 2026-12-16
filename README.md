@@ -30,13 +30,13 @@ These fields are set in the Gundi Portal.
 |---|---|---|---|
 | `username` | Yes | | Username of the Telematics Guru account. |
 | `password` | Yes | | Password of the Telematics Guru account. Stored as a secret. |
-| `base_url` | No | `https://api-emea04.telematics.guru` | API address. A pasted full URL is cut back to its server. Credentials are only ever sent to `https://*.telematics.guru`. |
+| `base_url` | No | `https://api-emea04.telematics.guru`, or the `TELEMATICS_GURU_API_BASE_URL` environment variable when set | API address. A pasted full URL is cut back to its server. Credentials are only ever sent to `https://*.telematics.guru`. |
 
 ### Get vehicle positions (`pull_assets`)
 
 | Field | Required | Default | Description |
 |---|---|---|---|
-| `organisation_ids` | No | every organisation the account sees | Telematics Guru organisations to read. The sign-in check lists them with their IDs. |
+| `organisation_ids` | No | every organisation the account sees | Telematics Guru organisations to read. The sign-in check lists them with their IDs. A connection saved earlier with a single `organisation_id` keeps reading only that organisation until this field is saved. |
 | `subject_type` | No | `truck` | EarthRanger subject subtype for vehicles seen for the first time. |
 
 ## Data mapping
@@ -127,7 +127,7 @@ The service is built and deployed by the repository's GitHub workflows: a merge 
 
 ## Troubleshooting
 
-- **The sign-in check says `valid_credentials: false`**: Telematics Guru refused the username or password (its own reason is in `error`), or the API address isn't a Telematics Guru server.
+- **The sign-in check says `valid_credentials: false`**: Telematics Guru refused the username or password, or the API address isn't a Telematics Guru server.
 - **The sign-in check fails with "Could not reach the provider"**: Telematics Guru didn't answer within 10 seconds; the credentials weren't checked. Try again later, or check the API address.
 - **`observations_sent: 0`**: no vehicle reported a new position since the last run; `positions_unchanged` counts them.
 - **`organisations_failed` lists an organisation**: the account can't see it, or Telematics Guru failed for it. Leave `organisation_ids` empty to read only what the account sees.

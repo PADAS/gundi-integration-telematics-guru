@@ -147,6 +147,19 @@ def test_organisation_ids_must_be_positive_numbers(value):
         PullAssetsConfig(organisation_ids=value)
 
 
+def test_earlier_single_organisation_setting_keeps_its_scope():
+    assert PullAssetsConfig(organisation_id=4317).organisation_ids == [4317]
+    # Saved from the portal, even empty, the new field wins
+    assert PullAssetsConfig(organisation_id=4317, organisation_ids=[]).organisation_ids is None
+    assert PullAssetsConfig(organisation_id=4317, organisation_ids=[5]).organisation_ids == [5]
+
+
+@pytest.mark.parametrize("value", [{}, {"10": True}])
+def test_organisation_ids_refuse_other_shapes(value):
+    with pytest.raises(pydantic.ValidationError):
+        PullAssetsConfig(organisation_ids=value)
+
+
 def test_every_field_and_action_has_a_description():
     for model in (TelematicsGuruAuthConfig, PullAssetsConfig):
         for name, prop in model.schema()["properties"].items():
@@ -184,7 +197,8 @@ async def test_auth_reports_an_address_that_is_not_telematics_guru(integration):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error,expected", [
-    (TelematicsGuruServerError("down", status_code=503), IntegrationBadResponseError),
+    (TelematicsGuruServerError("down", status_code=503), IntegrationConnectionError),
+    (TelematicsGuruServerError("broken", status_code=500), IntegrationBadResponseError),
     (TelematicsGuruConnectionError("no answer"), IntegrationConnectionError),
     (TelematicsGuruBadResponseError("html"), IntegrationBadResponseError),
 ])
@@ -199,8 +213,9 @@ async def test_auth_fails_instead_of_calling_credentials_invalid_when_the_servic
 @pytest.mark.asyncio
 async def test_auth_answers_quickly_without_retrying(integration, client):
     client.get_organisations.side_effect = [TelematicsGuruServerError("down", status_code=503), [{"id": 1}]]
-    with pytest.raises(IntegrationBadResponseError):
+    with pytest.raises(IntegrationConnectionError) as excinfo:
         await handlers.action_auth(integration=integration, action_config=TelematicsGuruAuthConfig(**AUTH_DATA))
+    assert excinfo.value.status_code == 503
     assert client.get_organisations.await_count == 1
 
 
@@ -288,7 +303,7 @@ async def test_pull_sends_the_other_organisations_when_one_fails_and_warns_once_
 @pytest.mark.asyncio
 async def test_pull_fails_when_no_organisation_answers(integration, client, state, send):
     client.get_assets.side_effect = TelematicsGuruServerError("down", status_code=503)
-    with pytest.raises(IntegrationBadResponseError) as excinfo:
+    with pytest.raises(IntegrationConnectionError) as excinfo:
         await pull(integration, organisation_ids=[10])
     assert excinfo.value.status_code == 503
     send.assert_not_awaited()
@@ -318,6 +333,51 @@ async def test_pull_waits_for_every_organisation_before_raising_an_unexpected_er
     with pytest.raises(RuntimeError):
         await pull(integration, organisation_ids=[10, 11])
     assert finished == [11]
+
+
+@pytest.mark.asyncio
+async def test_pull_keeps_what_came_through_when_the_token_is_refused_for_one_organisation(
+    integration, client, state, send
+):
+    async def get_assets(org_id):
+        if org_id == 11:
+            raise TelematicsGuruAuthError("token refused")
+        return [asset(1)]
+
+    client.get_assets.side_effect = get_assets
+    result = await pull(integration, organisation_ids=[10, 11])
+    assert result["observations_sent"] == 1
+    assert result["organisations_failed"] == [11]
+
+
+@pytest.mark.asyncio
+async def test_pull_keeps_the_category_and_code_when_every_organisation_is_hidden(integration, client, state, send):
+    client.get_assets.side_effect = TelematicsGuruAPIError("refused", status_code=403)
+    with pytest.raises(IntegrationConfigurationError, match="any of the 2 organisations") as excinfo:
+        await pull(integration, organisation_ids=[10, 11])
+    assert excinfo.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_pull_reports_the_failure_that_may_pass_when_organisations_fail_differently(
+    integration, client, state, send
+):
+    async def get_assets(org_id):
+        if org_id == 10:
+            raise TelematicsGuruAPIError("refused", status_code=403)
+        raise TelematicsGuruConnectionError("Telematics Guru couldn't be reached.")
+
+    client.get_assets.side_effect = get_assets
+    with pytest.raises(IntegrationConnectionError, match="Organisation 11"):
+        await pull(integration, organisation_ids=[10, 11])
+
+
+@pytest.mark.asyncio
+async def test_a_failed_pull_is_left_to_the_runner_to_log_once(integration, client, state, send, activity):
+    client.get_assets.side_effect = TelematicsGuruAPIError("refused", status_code=403)
+    with pytest.raises(IntegrationConfigurationError):
+        await pull(integration, organisation_ids=[10])
+    activity.publish.assert_not_awaited()
 
 
 @pytest.mark.asyncio

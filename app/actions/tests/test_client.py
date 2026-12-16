@@ -99,12 +99,13 @@ async def test_token_is_reused_while_valid():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", [400, 401, 403])
-async def test_rejected_sign_in_raises_auth_error_with_the_api_reason(status):
-    body = {"error": "invalid_credentials", "error_description": "Invalid login credentials."}
+async def test_rejected_sign_in_raises_auth_error_in_the_connectors_own_words(status):
+    body = {"error": "invalid_credentials", "error_description": "Wrong password s3cret for ranger."}
     client, _ = make_client(lambda request: httpx.Response(status, json=body))
     async with client:
-        with pytest.raises(TelematicsGuruAuthError, match="Invalid login credentials."):
+        with pytest.raises(TelematicsGuruAuthError) as excinfo:
             await client.test_connection()
+    assert str(excinfo.value) == "Telematics Guru didn't accept the username and password."
 
 
 @pytest.mark.asyncio

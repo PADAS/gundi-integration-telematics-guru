@@ -2,7 +2,7 @@ from typing import List, Optional
 
 import pydantic
 
-from app.actions.client import DEFAULT_BASE_URL
+from app import settings
 from app.actions.core import (
     AuthActionConfiguration,
     ExecutableActionMixin,
@@ -15,6 +15,9 @@ from app.services.utils import (
     UIOptions,
     find_config_for_action,
 )
+
+# The client checks this address like any other before using it
+DEFAULT_BASE_URL = (settings.TELEMATICS_GURU_API_BASE_URL or "").strip() or "https://api-emea04.telematics.guru"
 
 # Without a subject type EarthRanger makes new subjects rangers; Telematics Guru tracks vehicles
 # (as Wells Fargo Tracking, CarTrack, iTrackLive and Gestfrota, which default to truck).
@@ -106,12 +109,22 @@ class PullAssetsConfig(PullActionConfiguration):
         order=["run_on_schedule", "organisation_ids", "subject_type"],
     )
 
+    @pydantic.root_validator(pre=True)
+    def keep_the_earlier_single_organisation(cls, values):
+        # Earlier versions saved one organisation as organisation_id. Keep that
+        # scope until organisation_ids is saved, even empty, from the portal.
+        if isinstance(values, dict) and "organisation_ids" not in values and values.get("organisation_id"):
+            values = {**values, "organisation_ids": [values["organisation_id"]]}
+        return values
+
     @pydantic.validator("organisation_ids", pre=True, always=True)
     def organisation_ids_are_unique(cls, value):
         if value in (None, "", []):
             return None
         if isinstance(value, (int, str)):
             value = [value]
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("organisation IDs must be a list of whole numbers")
         ids = []
         for item in value:
             if isinstance(item, bool):
