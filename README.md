@@ -10,7 +10,7 @@ Every 2 minutes (as v1 did) the connector asks Telematics Guru for the latest po
 
 | Action | Portal name | What it does |
 |---|---|---|
-| `auth` | Check Telematics Guru sign-in | Signs in with the username and password and lists the organisations the account can see. Wrong credentials give `valid_credentials: false`; Telematics Guru being down fails the check with that reason instead. |
+| `auth` | Check Telematics Guru sign-in | Signs in with the username and password and lists the organisations the account can see. Wrong credentials give `valid_credentials: false`; Telematics Guru being down fails the check with that reason instead. It tries once and waits at most 10 seconds, since someone is waiting for the answer. |
 | `pull_assets` | Get vehicle positions | Every 2 minutes, sends each vehicle's latest position when it changed. |
 
 ## Prerequisites
@@ -53,7 +53,7 @@ Each vehicle (`GET /v1/organisation/{id}/asset`) becomes one observation, with t
 | `location` | `lastLatitude`, `lastLongitude` | |
 | `additional` | `speedKmH`, `heading`, `statusHumanized` | Same names as v1; empty values left out. |
 
-A vehicle with no position (or 0,0), no id, or no readable time is skipped and counted in the result (`vehicles_without_position`).
+A vehicle with no position (or 0,0), no id, or no readable time, or with a time before 2000 or more than a day ahead, is skipped and counted in the result (`vehicles_without_position`).
 
 ## Activity log
 
@@ -128,7 +128,7 @@ The service is built and deployed by the repository's GitHub workflows: a merge 
 ## Troubleshooting
 
 - **The sign-in check says `valid_credentials: false`**: Telematics Guru refused the username or password (its own reason is in `error`), or the API address isn't a Telematics Guru server.
-- **The sign-in check fails with "Could not reach the provider"**: Telematics Guru didn't answer; the credentials weren't checked. Try again later, or check the API address.
+- **The sign-in check fails with "Could not reach the provider"**: Telematics Guru didn't answer within 10 seconds; the credentials weren't checked. Try again later, or check the API address.
 - **`observations_sent: 0`**: no vehicle reported a new position since the last run; `positions_unchanged` counts them.
 - **`organisations_failed` lists an organisation**: the account can't see it, or Telematics Guru failed for it. Leave `organisation_ids` empty to read only what the account sees.
 - **To resend every position**: delete the action's state in Redis (key `integration_state.<integration_id>.pull_assets.no-source`).

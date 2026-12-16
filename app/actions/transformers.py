@@ -3,12 +3,12 @@
 Pure functions: no I/O, no Gundi client. The observation carries the same
 fields Gundi v1's EzyTrack integration sent, so connections migrated from v1
 keep their EarthRanger sources and data. A record that cannot become a valid
-observation (no id, no position, no usable timestamp) is skipped and counted,
+observation (no id, no position, no plausible timestamp) is skipped and counted,
 never guessed at.
 """
 import math
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 DEFAULT_SOURCE_TYPE = "tracking-device"
@@ -16,6 +16,11 @@ DEFAULT_SOURCE_TYPE = "tracking-device"
 ADDITIONAL_FIELDS = ("speedKmH", "heading", "statusHumanized")
 
 _FRACTION = re.compile(r"\.(\d+)")
+# A tracker clock can be wrong (a GPS week rollover, or .NET's 0001-01-01 for
+# "never"). A time outside these bounds is skipped: saved as the last time
+# sent, a future one would hide every real position until that date.
+EARLIEST_TIME = datetime(2000, 1, 1, tzinfo=timezone.utc)
+FUTURE_TOLERANCE = timedelta(days=1)
 
 
 def parse_timestamp(value: Any) -> Optional[datetime]:
@@ -66,12 +71,18 @@ def _text(value: Any) -> Optional[str]:
     return text or None
 
 
-def transform_asset(asset: Dict[str, Any], subject_type: str) -> Optional[Dict[str, Any]]:
+def _plausible(recorded_at: Optional[datetime], now: datetime) -> bool:
+    return recorded_at is not None and EARLIEST_TIME <= recorded_at <= now + FUTURE_TOLERANCE
+
+
+def transform_asset(
+    asset: Dict[str, Any], subject_type: str, now: Optional[datetime] = None
+) -> Optional[Dict[str, Any]]:
     """One asset (GET /v1/organisation/{id}/asset) to one observation, or None."""
     source = _text(asset.get("id"))
     location = _location(asset.get("lastLatitude"), asset.get("lastLongitude"))
     recorded_at = parse_timestamp(asset.get("lastConnectedUtc"))
-    if source is None or location is None or recorded_at is None:
+    if source is None or location is None or not _plausible(recorded_at, now or datetime.now(timezone.utc)):
         return None
     return {
         # The asset id never changes, as in v1 (its device_id)
@@ -86,12 +97,15 @@ def transform_asset(asset: Dict[str, Any], subject_type: str) -> Optional[Dict[s
     }
 
 
-def transform_assets(assets: List[Any], subject_type: str) -> Tuple[List[Dict[str, Any]], int]:
-    """Observations for the assets that have a position, and how many were skipped."""
+def transform_assets(
+    assets: List[Any], subject_type: str, now: Optional[datetime] = None
+) -> Tuple[List[Dict[str, Any]], int]:
+    """Observations for the assets that have a usable position, and how many were skipped."""
+    now = now or datetime.now(timezone.utc)
     observations = []
     skipped = 0
     for asset in assets or []:
-        observation = transform_asset(asset, subject_type) if isinstance(asset, dict) else None
+        observation = transform_asset(asset, subject_type, now) if isinstance(asset, dict) else None
         if observation is None:
             skipped += 1
         else:

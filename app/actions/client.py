@@ -153,34 +153,34 @@ class TelematicsGuruClient:
 
     async def _send(self, method: str, path: str, **kwargs) -> httpx.Response:
         """Send one request and map failures to this module's exceptions.
-        Messages name the path only, never a header or the form body."""
+
+        Messages are plain words shown in the portal: no path, header, form
+        body or HTTP code (the template adds the code from status_code). The
+        httpx error stays chained as the cause, for the runner's own logs."""
         url = f"{self._base_url}{path}"
         try:
             response = await self._http.request(method, url, **kwargs)
         except httpx.TimeoutException as e:
-            raise TelematicsGuruConnectionError(f"Telematics Guru didn't answer {path} in time.") from e
+            raise TelematicsGuruConnectionError("Telematics Guru didn't answer in time.") from e
         except httpx.TransportError as e:
-            raise TelematicsGuruConnectionError(
-                f"Telematics Guru couldn't be reached ({type(e).__name__})."
-            ) from e
+            raise TelematicsGuruConnectionError("Telematics Guru couldn't be reached.") from e
         status = response.status_code
         if status < 400:
             return response
         if status == 401:
             # A 403 is not this: it means the account can't see an organisation
             raise TelematicsGuruAuthError(
-                _error_description(response) or "Telematics Guru didn't accept the sign-in token (HTTP 401)."
+                _error_description(response) or "Telematics Guru didn't accept the sign-in token."
             )
         if status == 429:
-            raise TelematicsGuruRateLimitError("Telematics Guru asked to slow down (HTTP 429).")
+            raise TelematicsGuruRateLimitError("Telematics Guru asked Gundi to slow down.")
         if status >= 500:
-            raise TelematicsGuruServerError(
-                f"Telematics Guru had a problem on its side (HTTP {status}).", status_code=status
-            )
+            raise TelematicsGuruServerError("Telematics Guru had a problem on its side.", status_code=status)
+        detail = _error_description(response)
         raise TelematicsGuruAPIError(
-            f"Telematics Guru refused {path} (HTTP {status}).",
+            f"Telematics Guru refused the request: {detail}" if detail else "Telematics Guru refused the request.",
             status_code=status,
-            detail=_error_description(response),
+            detail=detail,
         )
 
     async def authenticate(self) -> str:

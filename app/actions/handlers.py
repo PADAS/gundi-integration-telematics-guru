@@ -50,16 +50,19 @@ RUN_LOCK_SOURCE_ID = "run-lock"
 WARNING_SOURCE_ID = "warned-organisations"
 # A warning about the same organisations is logged at most this often
 WARN_EVERY_SECONDS = 24 * 3600
+# The sign-in check answers someone waiting in the portal: one quick try, no retries
+AUTH_CHECK_TIMEOUT_SECONDS = 10.0
 
 state_manager = IntegrationStateManager()
 
 
-def _build_client(auth_config: TelematicsGuruAuthConfig) -> TelematicsGuruClient:
+def _build_client(auth_config: TelematicsGuruAuthConfig, **kwargs) -> TelematicsGuruClient:
     """The only place the Gundi config meets the client: unpack to plain values."""
     return TelematicsGuruClient(
         base_url=auth_config.base_url,
         username=auth_config.username,
         password=auth_config.password.get_secret_value(),
+        **kwargs,
     )
 
 
@@ -83,7 +86,7 @@ def _as_integration_error(error: TelematicsGuruError) -> IntegrationError:
     if isinstance(error, TelematicsGuruInvalidAddressError):
         return IntegrationConfigurationError(str(error))
     if isinstance(error, TelematicsGuruAuthError):
-        return IntegrationAuthError(f"Telematics Guru didn't accept the sign-in: {error}")
+        return IntegrationAuthError(str(error))
     if isinstance(error, TelematicsGuruRateLimitError):
         return IntegrationRateLimitError(str(error), status_code=429)
     if isinstance(error, TelematicsGuruServerError):
@@ -111,12 +114,12 @@ async def action_auth(integration: Integration, action_config: TelematicsGuruAut
     fails with that reason, so the portal doesn't call good credentials bad.
     """
     try:
-        client = _build_client(action_config)
+        client = _build_client(action_config, timeout=AUTH_CHECK_TIMEOUT_SECONDS)
     except TelematicsGuruInvalidAddressError as e:
         return {"valid_credentials": False, "error": str(e)}
     async with client:
         try:
-            organisations = await _with_retries(client.get_organisations)
+            organisations = await client.get_organisations()
         except TelematicsGuruAuthError as e:
             return {"valid_credentials": False, "error": str(e)}
         except TelematicsGuruError as e:
@@ -165,7 +168,11 @@ async def _fetch_assets(client: TelematicsGuruClient, organisation_ids: List[int
 
     # Sign in once before fanning out, so the organisations share the token
     await _with_retries(client.authenticate)
-    results = await asyncio.gather(*(one(org_id) for org_id in organisation_ids))
+    # return_exceptions: every read finishes before the client closes, even if one hits a bug
+    results = await asyncio.gather(*(one(org_id) for org_id in organisation_ids), return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
     for _, _, error in results:
         if isinstance(error, TelematicsGuruAuthError):
             raise error
@@ -178,8 +185,13 @@ async def _fetch_assets(client: TelematicsGuruClient, organisation_ids: List[int
     return assets, failures
 
 
+def _is_hidden_organisation(error: TelematicsGuruError) -> bool:
+    """Telematics Guru answers 403 "No access." (or 404) for an organisation the account can't see."""
+    return isinstance(error, TelematicsGuruAPIError) and error.status_code in (403, 404)
+
+
 def _failure_reason(error: TelematicsGuruError) -> str:
-    if isinstance(error, TelematicsGuruAPIError) and error.status_code in (403, 404):
+    if _is_hidden_organisation(error):
         return "the account can't see that organisation"
     return str(error).rstrip(".")
 
@@ -239,6 +251,11 @@ async def _pull_assets(integration_id: str, auth_config: TelematicsGuruAuthConfi
         # Nothing came through: fail the run with the reason, so it's retried and shows as an error
         org_id, error = next(iter(failures.items()))
         if len(failures) == 1:
+            if _is_hidden_organisation(error):
+                raise IntegrationConfigurationError(
+                    f"Telematics Guru didn't send vehicles for organisation {org_id} because "
+                    f"{_failure_reason(error)}.", status_code=error.status_code,
+                ) from error
             raise _as_integration_error(error) from error
         raise IntegrationBadResponseError(
             f"Telematics Guru didn't send vehicles for any of the {len(failures)} organisations. "

@@ -89,6 +89,18 @@ def test_assets_without_a_usable_position_are_skipped_and_counted(override):
     assert transform_assets([{**ASSET, **override}], "vehicle") == ([], 1)
 
 
+@pytest.mark.parametrize("value", ["1970-01-01T00:00:00", "1999-12-31T23:59:59", "2026-12-18T00:00:00"])
+def test_impossible_times_are_skipped(value):
+    now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+    assert transform_assets([{**ASSET, "lastConnectedUtc": value}], "vehicle", now=now) == ([], 1)
+
+
+def test_a_clock_slightly_ahead_is_kept():
+    now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+    observations, skipped = transform_assets([{**ASSET, "lastConnectedUtc": "2026-12-16T18:00:00"}], "vehicle", now=now)
+    assert len(observations) == 1 and skipped == 0
+
+
 def test_bad_records_are_skipped_and_the_rest_kept():
     records = [ASSET, "garbage", None, {**ASSET, "id": 2, "lastLatitude": None}]
     observations, skipped = transform_assets(records, "vehicle")

@@ -1,3 +1,4 @@
+import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import pydantic
@@ -162,7 +163,7 @@ async def test_auth_reports_valid_credentials_and_organisations(integration, cli
     result = await handlers.action_auth(integration=integration, action_config=config)
     assert result == {"valid_credentials": True, "organisations": [{"id": 10, "name": "Org A"}]}
     client.cls.assert_called_once_with(
-        base_url="https://api-emea03.telematics.guru", username="ranger", password="s3cret",
+        base_url="https://api-emea03.telematics.guru", username="ranger", password="s3cret", timeout=10.0,
     )
 
 
@@ -196,10 +197,18 @@ async def test_auth_fails_instead_of_calling_credentials_invalid_when_the_servic
 
 
 @pytest.mark.asyncio
-async def test_auth_retries_a_brief_outage(integration, client):
+async def test_auth_answers_quickly_without_retrying(integration, client):
     client.get_organisations.side_effect = [TelematicsGuruServerError("down", status_code=503), [{"id": 1}]]
-    result = await handlers.action_auth(integration=integration, action_config=TelematicsGuruAuthConfig(**AUTH_DATA))
-    assert result["valid_credentials"] is True
+    with pytest.raises(IntegrationBadResponseError):
+        await handlers.action_auth(integration=integration, action_config=TelematicsGuruAuthConfig(**AUTH_DATA))
+    assert client.get_organisations.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_auth_error_message_is_the_api_reason_only(integration, client):
+    error = handlers._as_integration_error(TelematicsGuruAuthError("Invalid login credentials."))
+    assert isinstance(error, IntegrationAuthError)
+    assert str(error) == "Invalid login credentials."
 
 
 # Vehicle positions
@@ -284,6 +293,31 @@ async def test_pull_fails_when_no_organisation_answers(integration, client, stat
     assert excinfo.value.status_code == 503
     send.assert_not_awaited()
     assert "run-lock" not in state
+
+
+@pytest.mark.asyncio
+async def test_pull_names_the_organisation_the_account_cant_see(integration, client, state, send):
+    client.get_assets.side_effect = TelematicsGuruAPIError("No access.", status_code=403)
+    with pytest.raises(IntegrationConfigurationError, match="organisation 10 because the account can't see"):
+        await pull(integration, organisation_ids=[10])
+    send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_pull_waits_for_every_organisation_before_raising_an_unexpected_error(integration, client, state, send):
+    finished = []
+
+    async def get_assets(org_id):
+        if org_id == 10:
+            raise RuntimeError("bug")
+        await asyncio.sleep(0.01)
+        finished.append(org_id)
+        return [asset(org_id)]
+
+    client.get_assets.side_effect = get_assets
+    with pytest.raises(RuntimeError):
+        await pull(integration, organisation_ids=[10, 11])
+    assert finished == [11]
 
 
 @pytest.mark.asyncio
