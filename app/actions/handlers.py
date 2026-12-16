@@ -138,8 +138,9 @@ async def _check_sign_in(client: TelematicsGuruClient) -> dict:
     try:
         organisations = await client.get_organisations()
     except TelematicsGuruAuthError as e:
-        # The sign-in worked; Telematics Guru then refused its own token
-        raise IntegrationBadResponseError(str(e), status_code=401) from e
+        # The sign-in worked; Telematics Guru then refused its own token. No
+        # 401 on the error: the portal would read that as a wrong password.
+        raise IntegrationBadResponseError(str(e)) from e
     return {
         "valid_credentials": True,
         "organisations": [

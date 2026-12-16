@@ -195,7 +195,9 @@ async def test_auth_does_not_call_accepted_credentials_invalid_when_the_token_is
     client.get_organisations.side_effect = TelematicsGuruAuthError("Telematics Guru didn't accept the sign-in token.")
     with pytest.raises(IntegrationBadResponseError) as excinfo:
         await handlers.action_auth(integration=integration, action_config=TelematicsGuruAuthConfig(**AUTH_DATA))
-    assert excinfo.value.status_code == 401
+    # The portal's connection test must not read it as a wrong password
+    from app.services.action_runner import _ephemeral_status_for
+    assert _ephemeral_status_for(excinfo.value, fallback=500) == 500
 
 
 @pytest.mark.asyncio

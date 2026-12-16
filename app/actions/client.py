@@ -189,7 +189,7 @@ class TelematicsGuruClient:
         """POST /v1/user/authenticate. Returns the bearer token, reusing the
         current one while it is still valid."""
         now = time.time()
-        if self._token and self._token_expires_at > now + TOKEN_EXPIRY_BUFFER_SECONDS:
+        if self._token and self._token_expires_at > now:
             return self._token
 
         form = {"Username": self._username, "Password": self._password}
@@ -211,7 +211,8 @@ class TelematicsGuruClient:
         if isinstance(lifetime, bool) or not isinstance(lifetime, (int, float)) or lifetime <= 0:
             lifetime = DEFAULT_TOKEN_LIFETIME_SECONDS
         self._token = token
-        self._token_expires_at = now + lifetime
+        # Renew a little early; a short-lived token keeps half its life, so it is still reused
+        self._token_expires_at = now + lifetime - min(TOKEN_EXPIRY_BUFFER_SECONDS, lifetime / 2)
         return token
 
     async def test_connection(self) -> None:

@@ -119,6 +119,23 @@ async def test_a_token_that_cant_go_in_a_header_is_a_bad_response(token):
 
 
 @pytest.mark.asyncio
+async def test_a_short_lived_token_is_still_reused():
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        if request.url.path == "/v1/user/authenticate":
+            return httpx.Response(200, json={"access_token": "t", "expires_in": 30})
+        return httpx.Response(200, json=[])
+
+    client, _ = make_client(handler)
+    async with client:
+        await client.get_organisations()
+        await client.get_organisations()
+    assert calls.count("/v1/user/authenticate") == 1
+
+
+@pytest.mark.asyncio
 async def test_rejected_sign_in_without_reason_still_raises_auth_error():
     client, _ = make_client(lambda request: httpx.Response(400, text="Bad Request"))
     async with client:
