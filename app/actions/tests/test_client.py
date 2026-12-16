@@ -11,7 +11,7 @@ from app.services.client import (
 )
 
 BASE_URL = "https://api.example.telematics.guru"
-TOKEN_RESPONSE = {"accessToken": "token-abc", "tokenType": "Bearer", "expiresIn": 3600}
+TOKEN_RESPONSE = {"access_token": "token-abc", "token_type": "bearer", "expires_in": 3600}
 
 
 def make_client(handler, **kwargs):
