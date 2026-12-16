@@ -1,77 +1,65 @@
 # Telematics Guru Gundi Connector
 
-Connects [Telematics Guru](https://telematics.guru), the asset tracking platform from Digital Matter, to the Gundi data integration platform. It forwards asset positions to conservation platforms such as EarthRanger, and can record asset readings back in Telematics Guru.
+Connects [Telematics Guru](https://telematics.guru), the vehicle and asset tracking platform from Digital Matter, to the Gundi data integration platform. It sends vehicle positions to conservation platforms such as EarthRanger. Tracking companies such as EzyTrack run their customers' accounts on it.
+
+It replaces Gundi v1's EzyTrack integration, which read the same API, and sends the same fields, so migrated connections keep their EarthRanger sources.
 
 ## What it does
 
-Every 15 minutes the connector asks the Telematics Guru Client API for the latest position of each asset in an organisation, turns each position into a Gundi observation, and sends it to Gundi. It remembers the last position it sent for each asset, so an asset that has not reported since the previous run is not sent again.
+Every 2 minutes (as v1 did) the connector asks Telematics Guru for the latest position of every vehicle in the account's organisations, turns each one into a Gundi observation, and sends it to Gundi. It remembers the last position it sent for each vehicle, so a vehicle that hasn't moved or reported since the previous run isn't sent again.
 
-| Action | Type | What it does |
+| Action | Portal name | What it does |
 |---|---|---|
-| `auth` | Auth | Checks the username and password by requesting a token. |
-| `pull_assets` | Pull, every 15 min | Sends the latest position of every asset in the organisation. |
-| `pull_tagged_asset_locations` | Pull, every 15 min | Sends the latest position of every tagged (Bluetooth) asset in the organisation. |
-| `push_reading` | Push | Records an odometer or run-hour reading for an asset in Telematics Guru. |
+| `auth` | Check Telematics Guru sign-in | Signs in with the username and password and lists the organisations the account can see. Wrong credentials give `valid_credentials: false`; Telematics Guru being down fails the check with that reason instead. It tries once and waits at most 10 seconds, since someone is waiting for the answer. |
+| `pull_assets` | Get vehicle positions | Every 2 minutes, sends each vehicle's latest position when it changed. |
 
 ## Prerequisites
 
-- **Telematics Guru account**: a username and password with access to the organisation. Two-factor authentication is not practical for scheduled runs; see the note on `otp` below.
-- **Organisation ID**: the numeric ID of the organisation in Telematics Guru.
-- **API server for your region**: Telematics Guru hosts accounts on regional servers. The default is `https://api-emea04.telematics.guru`; use the server that matches your account.
-- **Gundi access**: an integration of this type configured in the Gundi Portal.
+- **Telematics Guru account**: a username and password of an account that sees the vehicles. Accounts with two-factor sign-in can't be used for scheduled runs.
+- **API address**: the regional server the account is on. The default is `https://api-emea04.telematics.guru`, where every v1 EzyTrack connection is.
+- **Gundi access**: a connection of this type set up in the Gundi Portal.
 - **Python 3.10+** and **Docker** for local development.
 
 ## Configuration
 
 These fields are set in the Gundi Portal.
 
-### Auth action (`auth`)
+### Sign-in (`auth`)
 
 | Field | Required | Default | Description |
 |---|---|---|---|
 | `username` | Yes | | Username of the Telematics Guru account. |
 | `password` | Yes | | Password of the Telematics Guru account. Stored as a secret. |
-| `base_url` | No | `https://api-emea04.telematics.guru` | API server for your region. |
-| `otp` | No | | One-time password for accounts with two-factor authentication. It expires in seconds, so it only helps a manual credentials test. |
+| `base_url` | No | `https://api-emea04.telematics.guru`, or the `TELEMATICS_GURU_API_BASE_URL` environment variable when set | API address. A pasted full URL is cut back to its server. Credentials are only ever sent to `https://*.telematics.guru`. |
 
-### Pull actions (`pull_assets`, `pull_tagged_asset_locations`)
+### Get vehicle positions (`pull_assets`)
 
 | Field | Required | Default | Description |
 |---|---|---|---|
-| `organisation_id` | Yes | | ID of the Telematics Guru organisation to read from. |
-| `subject_type` | No | `vehicle` | EarthRanger subject type given to the tracked assets. |
-
-### Push action (`push_reading`)
-
-No settings. The pushed data carries the reading:
-
-| Field | Required | Description |
-|---|---|---|
-| `assetId` | Yes | Telematics Guru asset ID. |
-| `timeUtc` | Yes | Time of the reading, in UTC. |
-| `odometerReadingMeters` | No | Odometer reading in meters. |
-| `runHourReadingSeconds` | No | Run-hour reading in seconds. |
-| `createdUserId` | No | Telematics Guru user who took the reading. |
-
-### Environment variables
-
-| Variable | Default | Description |
-|---|---|---|
-| `TELEMATICS_GURU_API_BASE_URL` | `https://api-emea04.telematics.guru` | API server used when an integration leaves `base_url` empty. |
-
-The standard action runner variables (`GUNDI_API_BASE_URL`, `KEYCLOAK_*`, `REDIS_*`) are listed in `.env.example`.
+| `organisation_ids` | No | every organisation the account sees | Telematics Guru organisations to read. The sign-in check lists them with their IDs. A connection saved earlier with a single `organisation_id` keeps reading only that organisation until this field is saved. |
+| `subject_type` | No | `truck` | EarthRanger subject subtype for vehicles seen for the first time. |
 
 ## Data mapping
 
-| Observation field | `pull_assets` (Asset) | `pull_tagged_asset_locations` (TaggedAssetDetailed) |
-|---|---|---|
-| `source` | `code`, or `id` when there is no code | `assetId` |
-| `source_name` | `name` | `name` |
-| `recorded_at` | `lastConnectedUtc` | `lastConnected` |
-| `location` | `lastLatitude`, `lastLongitude` | `latitude`, `longitude` |
-| `additional` | `speed_kmh`, `heading`, `in_trip` | `temperature`, `battery_voltage` |
+Each vehicle (`GET /v1/organisation/{id}/asset`) becomes one observation, with the fields v1 sent:
 
-A record with no source, no valid position, or no readable timestamp is skipped and counted in the action's result (`records_skipped`). Timestamps with no offset are read as UTC.
+| Observation field | From | Notes |
+|---|---|---|
+| `source` | `id` | Never changes, as v1's `device_id`. |
+| `source_name` | `name` | The id when there is no name. |
+| `type` | `assetTypeId` | As v1; `tracking-device` when there is none. |
+| `subject_type` | `subject_type` setting | v1 took it from the device group. |
+| `recorded_at` | `lastConnectedUtc` | Read as UTC. |
+| `location` | `lastLatitude`, `lastLongitude` | |
+| `additional` | `speedKmH`, `heading`, `statusHumanized` | Same names as v1; empty values left out. |
+
+A vehicle with no position (or 0,0), no id, or no readable time, or with a time before 2000 or more than a day ahead, is skipped and counted in the result (`vehicles_without_position`).
+
+## Activity log
+
+- A run logs one completion event with its counts; nothing is logged when it starts.
+- When some organisations fail and others work, one warning names them, at most once a day while it keeps happening.
+- When nothing comes through, the run fails with the reason in plain words and Gundi retries it. Credentials and tokens never appear in logs or messages.
 
 ## Local development
 
@@ -79,7 +67,7 @@ A record with no source, no valid position, or no readable timestamp is skipped 
 
 ```bash
 cp local/.env.local.example local/.env.local
-# Edit local/.env.local and set KEYCLOAK_CLIENT_SECRET (ask the Gundi team)
+# Edit local/.env.local and set GUNDI_OAUTH_CLIENT_SECRET (ask the Gundi team)
 ```
 
 ### 2. Install dependencies
@@ -115,17 +103,23 @@ The connector's tests need no network and no Redis: the client is tested against
 ```
 app/
 ├── actions/
-│   ├── configurations.py   # Config models shown in the Gundi Portal
-│   ├── handlers.py         # auth, pull_assets, pull_tagged_asset_locations, push_reading
-│   └── tests/              # Tests for the handlers, client and transformers
-├── services/
 │   ├── client.py           # Telematics Guru API client (no Gundi imports)
-│   └── transformers.py     # API records to Gundi observations
-└── settings/
-    └── integration.py      # TELEMATICS_GURU_API_BASE_URL
+│   ├── configurations.py   # Config models shown in the Gundi Portal
+│   ├── handlers.py         # auth, pull_assets
+│   ├── transformers.py     # Vehicles to Gundi observations
+│   └── tests/              # Tests for the handlers, client and transformers
 ```
 
-Everything else under `app/` comes from the [action runner template](https://github.com/PADAS/gundi-integration-action-runner) and should stay unchanged so template updates can be merged.
+`app/actions/core.py` and `app/services/self_registration.py` add one thing to the template: the `@action_description` annotation, which sets the text shown for each action in the portal. Everything else under `app/` comes from the [action runner template](https://github.com/PADAS/gundi-integration-action-runner) and should stay unchanged so template updates can be merged.
+
+## Register the integration type
+
+```bash
+python -m app.register --slug telematics_guru --name "Telematics Guru" \
+  --description "Patrol and support vehicle locations from Telematics Guru."
+```
+
+The description matches the wording of the EzyTrack entry on earthranger.com/integrations. With `REGISTER_ON_START`, set `INTEGRATION_TYPE_SLUG`, `INTEGRATION_TYPE_NAME` and `INTEGRATION_TYPE_DESCRIPTION` to the same values.
 
 ## Deployment
 
@@ -133,7 +127,8 @@ The service is built and deployed by the repository's GitHub workflows: a merge 
 
 ## Troubleshooting
 
-- **`valid_credentials: false` on the auth action**: the API rejected the username or password, or the account is on a different regional server. Check `base_url`.
-- **A pull action reports `observations_sent: 0`**: no asset has reported a new position since the last run. `observations_unchanged` shows how many were held back for that reason.
-- **`records_skipped` is high**: assets with no position yet, or records whose field names differ from the mapping above. Compare a raw API response with `app/services/transformers.py`.
-- **To resend every position**: delete the action's state in Redis (key `integration_state.<integration_id>.<action_id>.no-source`).
+- **The sign-in check says `valid_credentials: false`**: Telematics Guru refused the username or password, or the API address isn't a Telematics Guru server.
+- **The sign-in check fails with "Could not reach the provider"**: Telematics Guru didn't answer within 10 seconds; the credentials weren't checked. Try again later, or check the API address.
+- **`observations_sent: 0`**: no vehicle reported a new position since the last run; `positions_unchanged` counts them.
+- **`organisations_failed` lists an organisation**: the account can't see it, or Telematics Guru failed for it. Leave `organisation_ids` empty to read only what the account sees.
+- **To resend every position**: delete the action's state in Redis (key `integration_state.<integration_id>.pull_assets.no-source`).
