@@ -296,6 +296,11 @@ async def _pull_assets(integration_id: str, auth_config: TelematicsGuruAuthConfi
     observations, skipped = transform_assets(assets, config.subject_type)
     state = await state_manager.get_state(integration_id=integration_id, action_id=PULL_ASSETS_ACTION_ID)
     last_seen = _saved_last_seen(state)
+    if not failures:
+        # Forget vehicles no longer in the account. Only after a full read: an
+        # organisation that failed this time still has its vehicles.
+        current = {o["source"] for o in observations} | {str(a.get("id")) for a in assets if isinstance(a, dict)}
+        last_seen = {source: time for source, time in last_seen.items() if source in current}
     new_observations = filter_new_observations(observations, last_seen)
 
     # Save after each batch so a failure midway doesn't resend what went through

@@ -295,6 +295,30 @@ async def test_pull_does_not_resend_unchanged_positions(integration, client, sta
 
 
 @pytest.mark.asyncio
+async def test_pull_forgets_vehicles_no_longer_in_the_account(integration, client, state, send):
+    client.get_assets.return_value = [asset(1), asset(2)]
+    await pull(integration, organisation_ids=[10])
+    client.get_assets.return_value = [asset(1), asset(3)]
+    await pull(integration, organisation_ids=[10])
+    assert set(state["no-source"]["last_seen"]) == {"1", "3"}
+
+
+@pytest.mark.asyncio
+async def test_pull_keeps_vehicles_of_an_organisation_that_failed_this_time(integration, client, state, send):
+    client.get_assets.side_effect = lambda org_id: [asset(org_id)]
+    await pull(integration, organisation_ids=[10, 11])
+
+    async def one_fails(org_id):
+        if org_id == 11:
+            raise TelematicsGuruServerError("down", status_code=500)
+        return [asset(10, connected="2026-12-16T17:30:00")]
+
+    client.get_assets.side_effect = one_fails
+    await pull(integration, organisation_ids=[10, 11])
+    assert set(state["no-source"]["last_seen"]) == {"10", "11"}
+
+
+@pytest.mark.asyncio
 async def test_pull_reads_every_organisation_the_account_sees_when_none_is_set(integration, client, state, send):
     client.get_organisations.return_value = [{"id": 10}, {"id": 11}, {"id": 10}, {"id": "x"}]
     client.get_assets.side_effect = lambda org_id: [asset(org_id * 100)]
