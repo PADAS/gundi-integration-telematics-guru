@@ -22,7 +22,6 @@ def parse_timestamp(value: Any) -> Optional[datetime]:
     Accepts a trailing "Z", any number of fractional digits, and timestamps
     with no offset, which are read as UTC (the API's fields are named *Utc).
     """
-    # TODO: confirm the timestamp format against a live API response.
     if not isinstance(value, str) or not value.strip():
         return None
     text = value.strip().replace("Z", "+00:00")
@@ -67,15 +66,22 @@ def _observation(source, source_name, subject_type, recorded_at, location, addit
 
 
 def transform_asset(asset: Dict[str, Any], subject_type: str) -> Optional[Dict[str, Any]]:
-    """One Asset (GET /v1/organisation/{id}/asset) to one observation."""
-    # TODO: confirm these field names against a live API response.
-    source = asset.get("code") or asset.get("id")
+    """One Asset (GET /v1/organisation/{id}/asset) to one observation.
+
+    The source is the asset id: it never changes, while `code` (often the
+    registration plate) is optional and can be added or edited later.
+    """
+    source = asset.get("id")
     location = _location(asset.get("lastLatitude"), asset.get("lastLongitude"))
     recorded_at = parse_timestamp(asset.get("lastConnectedUtc"))
     if source in (None, "") or location is None or recorded_at is None:
         return None
-    additional = _pick(asset, {"speedKmH": "speed_kmh", "heading": "heading", "inTrip": "in_trip"})
-    return _observation(str(source), asset.get("name"), subject_type, recorded_at, location, additional)
+    additional = _pick(
+        asset, {"code": "code", "speedKmH": "speed_kmh", "heading": "heading", "inTrip": "in_trip"}
+    )
+    return _observation(
+        str(source), asset.get("name") or asset.get("code"), subject_type, recorded_at, location, additional
+    )
 
 
 def transform_tagged_location(item: Dict[str, Any], subject_type: str) -> Optional[Dict[str, Any]]:
