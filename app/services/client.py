@@ -16,7 +16,7 @@ DEFAULT_BASE_URL = "https://api-emea04.telematics.guru"
 DEFAULT_TIMEOUT_SECONDS = 30.0
 # Refresh the token this many seconds before it expires
 TOKEN_EXPIRY_BUFFER_SECONDS = 60
-# Used when the authenticate response carries no expiresIn
+# Used when the authenticate response carries no expires_in
 DEFAULT_TOKEN_LIFETIME_SECONDS = 3600
 
 
@@ -126,13 +126,13 @@ class TelematicsGuruClient:
             form["Otp"] = self._otp
         response = await self._send("POST", "/v1/user/authenticate", data=form)
         data = response.json()
-        token = data.get("accessToken") if isinstance(data, dict) else None
+        token = data.get("access_token") if isinstance(data, dict) else None
         if not token:
             raise TelematicsGuruAuthError(
-                "The authenticate response did not contain an accessToken"
+                "The authenticate response did not contain an access_token"
             )
         self._token = token
-        self._token_expires_at = now + (data.get("expiresIn") or DEFAULT_TOKEN_LIFETIME_SECONDS)
+        self._token_expires_at = now + (data.get("expires_in") or DEFAULT_TOKEN_LIFETIME_SECONDS)
         return token
 
     async def test_connection(self) -> None:
