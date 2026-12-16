@@ -1,30 +1,33 @@
 from unittest.mock import AsyncMock, MagicMock
 
+import pydantic
 import pytest
 
 from app.actions import handlers
-from app.actions.configurations import (
-    AssetReadingPayload,
-    PullAssetsConfig,
-    PullTaggedLocationsConfig,
-    PushReadingActionConfig,
-    TelematicsGuruAuthConfig,
-)
-from app.services.client import (
+from app.actions.client import (
     TelematicsGuruAPIError,
     TelematicsGuruAuthError,
+    TelematicsGuruBadResponseError,
+    TelematicsGuruConnectionError,
     TelematicsGuruServerError,
 )
-from app.services.errors import ConfigurationNotFound
+from app.actions.configurations import PullAssetsConfig, TelematicsGuruAuthConfig
+from app.services.errors import (
+    ConfigurationNotFound,
+    IntegrationAuthError,
+    IntegrationBadResponseError,
+    IntegrationConfigurationError,
+    IntegrationConnectionError,
+)
 
 INTEGRATION_ID = "779ff3ab-5589-4f4c-9e0a-ae8d6c9edff0"
 AUTH_DATA = {"username": "ranger", "password": "s3cret"}
 
 
-def asset(asset_id, connected="2026-02-20T10:15:30Z", **extra):
+def asset(asset_id, connected="2026-12-16T17:15:54", **extra):
     return {
-        "id": asset_id, "code": f"TG-{asset_id}", "name": f"Vehicle {asset_id}",
-        "lastLatitude": -1.29, "lastLongitude": 36.82, "lastConnectedUtc": connected, **extra,
+        "id": asset_id, "name": f"Vehicle {asset_id}", "assetTypeId": 6,
+        "lastLatitude": -16.1, "lastLongitude": 29.9, "lastConnectedUtc": connected, **extra,
     }
 
 
@@ -52,10 +55,9 @@ def client(mocker):
     client = MagicMock()
     client.__aenter__ = AsyncMock(return_value=client)
     client.__aexit__ = AsyncMock(return_value=None)
-    client.test_connection = AsyncMock()
+    client.authenticate = AsyncMock(return_value="token")
+    client.get_organisations = AsyncMock(return_value=[{"id": 10, "name": "Org A"}])
     client.get_assets = AsyncMock(return_value=[])
-    client.get_tagged_asset_locations = AsyncMock(return_value=[])
-    client.capture_reading = AsyncMock(return_value=[{"assetId": 9}])
     client.cls = mocker.patch.object(handlers, "TelematicsGuruClient", return_value=client)
     return client
 
@@ -65,13 +67,23 @@ def state(mocker):
     stored = {}
 
     async def get_state(integration_id, action_id, source_id="no-source"):
-        return dict(stored.get(action_id, {}))
+        return dict(stored.get(source_id, {}))
 
     async def set_state(integration_id, action_id, state, source_id="no-source"):
-        stored[action_id] = {"last_seen": dict(state["last_seen"])}
+        stored[source_id] = {"last_seen": dict(state["last_seen"])}
 
-    mocker.patch.object(handlers.state_manager, "get_state", side_effect=get_state)
-    mocker.patch.object(handlers.state_manager, "set_state", side_effect=set_state)
+    async def set_if_absent(integration_id, action_id, *, ttl_seconds, source_id="no-source"):
+        if source_id in stored:
+            return False
+        stored[source_id] = {"ttl": ttl_seconds}
+        return True
+
+    async def delete_state(integration_id, action_id, source_id="no-source"):
+        stored.pop(source_id, None)
+
+    for name, func in [("get_state", get_state), ("set_state", set_state),
+                       ("set_if_absent", set_if_absent), ("delete_state", delete_state)]:
+        mocker.patch.object(handlers.state_manager, name, side_effect=func)
     return stored
 
 
@@ -82,175 +94,258 @@ def send(mocker):
 
 @pytest.fixture(autouse=True)
 def activity(mocker):
-    mocker.patch("app.services.activity_logger.publish_event", new_callable=AsyncMock)
-    return mocker.patch.object(handlers, "log_action_activity", new_callable=AsyncMock)
+    publish = mocker.patch("app.services.activity_logger.publish_event", new_callable=AsyncMock)
+    log = mocker.patch.object(handlers, "log_action_activity", new_callable=AsyncMock)
+    log.publish = publish
+    return log
 
+
+async def pull(integration, **config):
+    return await handlers.action_pull_assets(integration=integration, action_config=PullAssetsConfig(**config))
+
+
+# Configuration
+
+def test_auth_config_defaults_and_trims():
+    config = TelematicsGuruAuthConfig(username="  ranger ", password="s3cret", base_url="  ")
+    assert config.username == "ranger"
+    assert config.base_url == "https://api-emea04.telematics.guru"
+
+
+@pytest.mark.parametrize("data", [
+    {"username": " ", "password": "s3cret"},
+    {"username": "ranger", "password": ""},
+])
+def test_auth_config_refuses_blank_credentials(data):
+    with pytest.raises(pydantic.ValidationError):
+        TelematicsGuruAuthConfig(**data)
+
+
+def test_password_is_masked():
+    assert "s3cret" not in repr(TelematicsGuruAuthConfig(**AUTH_DATA))
+    assert TelematicsGuruAuthConfig.schema()["properties"]["password"]["writeOnly"] is True
+
+
+@pytest.mark.parametrize("value,expected", [
+    (None, "vehicle"), ("", "vehicle"), ("  ", "vehicle"), (" Truck ", "truck"),
+])
+def test_subject_subtype_is_optional_and_lowercase(value, expected):
+    assert PullAssetsConfig(subject_type=value).subject_type == expected
+
+
+@pytest.mark.parametrize("value,expected", [
+    (None, None), ([], None), ("", None), ([4317, "5278", 4317], [4317, 5278]), (4317, [4317]),
+])
+def test_organisation_ids_are_optional_and_unique(value, expected):
+    assert PullAssetsConfig(organisation_ids=value).organisation_ids == expected
+
+
+@pytest.mark.parametrize("value", [["abc"], [0], [-3], [True]])
+def test_organisation_ids_must_be_positive_numbers(value):
+    with pytest.raises(pydantic.ValidationError):
+        PullAssetsConfig(organisation_ids=value)
+
+
+def test_every_field_and_action_has_a_description():
+    for model in (TelematicsGuruAuthConfig, PullAssetsConfig):
+        for name, prop in model.schema()["properties"].items():
+            assert prop.get("description"), f"{model.__name__}.{name}"
+    for func in (handlers.action_auth, handlers.action_pull_assets):
+        assert func.action_title and func.action_description
+
+
+# Sign-in check
 
 @pytest.mark.asyncio
-async def test_auth_reports_valid_credentials(integration, client):
-    config = TelematicsGuruAuthConfig(**AUTH_DATA, base_url=" https://api-apac01.telematics.guru ")
-    assert await handlers.action_auth(integration=integration, action_config=config) == {"valid_credentials": True}
+async def test_auth_reports_valid_credentials_and_organisations(integration, client):
+    config = TelematicsGuruAuthConfig(**AUTH_DATA, base_url="https://api-emea03.telematics.guru")
+    result = await handlers.action_auth(integration=integration, action_config=config)
+    assert result == {"valid_credentials": True, "organisations": [{"id": 10, "name": "Org A"}]}
     client.cls.assert_called_once_with(
-        base_url="https://api-apac01.telematics.guru", username="ranger", password="s3cret", otp=None,
+        base_url="https://api-emea03.telematics.guru", username="ranger", password="s3cret",
     )
 
 
 @pytest.mark.asyncio
-async def test_auth_uses_default_base_url_and_passes_otp(integration, client):
-    config = TelematicsGuruAuthConfig(**AUTH_DATA, otp="123456")
-    await handlers.action_auth(integration=integration, action_config=config)
-    kwargs = client.cls.call_args.kwargs
-    assert kwargs["base_url"] == handlers.TELEMATICS_GURU_API_BASE_URL
-    assert kwargs["otp"] == "123456"
+async def test_auth_reports_invalid_credentials(integration, client):
+    client.get_organisations.side_effect = TelematicsGuruAuthError("Invalid login credentials.")
+    result = await handlers.action_auth(integration=integration, action_config=TelematicsGuruAuthConfig(**AUTH_DATA))
+    assert result == {"valid_credentials": False, "error": "Invalid login credentials."}
 
 
 @pytest.mark.asyncio
-async def test_auth_reports_rejected_credentials_without_raising(integration, client):
-    client.test_connection.side_effect = TelematicsGuruAuthError("POST /v1/user/authenticate returned HTTP 401")
-    result = await handlers.action_auth(
-        integration=integration, action_config=TelematicsGuruAuthConfig(**AUTH_DATA),
-    )
+async def test_auth_reports_an_address_that_is_not_telematics_guru(integration):
+    config = TelematicsGuruAuthConfig(**AUTH_DATA, base_url="https://evil.example.com")
+    result = await handlers.action_auth(integration=integration, action_config=config)
     assert result["valid_credentials"] is False
-    assert "401" in result["message"]
+    assert "telematics.guru" in result["error"]
 
 
 @pytest.mark.asyncio
-async def test_auth_raises_when_the_api_is_down(integration, client):
-    client.test_connection.side_effect = TelematicsGuruServerError("HTTP 503")
-    with pytest.raises(TelematicsGuruServerError):
+@pytest.mark.parametrize("error,expected", [
+    (TelematicsGuruServerError("down", status_code=503), IntegrationBadResponseError),
+    (TelematicsGuruConnectionError("no answer"), IntegrationConnectionError),
+    (TelematicsGuruBadResponseError("html"), IntegrationBadResponseError),
+])
+async def test_auth_fails_instead_of_calling_credentials_invalid_when_the_service_is_down(
+    integration, client, error, expected
+):
+    client.get_organisations.side_effect = error
+    with pytest.raises(expected):
         await handlers.action_auth(integration=integration, action_config=TelematicsGuruAuthConfig(**AUTH_DATA))
 
 
 @pytest.mark.asyncio
-async def test_pull_assets_sends_observations_and_stores_state(integration, client, state, send):
+async def test_auth_retries_a_brief_outage(integration, client):
+    client.get_organisations.side_effect = [TelematicsGuruServerError("down", status_code=503), [{"id": 1}]]
+    result = await handlers.action_auth(integration=integration, action_config=TelematicsGuruAuthConfig(**AUTH_DATA))
+    assert result["valid_credentials"] is True
+
+
+# Vehicle positions
+
+@pytest.mark.asyncio
+async def test_pull_sends_observations_and_remembers_them(integration, client, state, send, activity):
     client.get_assets.return_value = [asset(1), asset(2), asset(3, lastLatitude=None)]
-    result = await handlers.action_pull_assets(
-        integration=integration, action_config=PullAssetsConfig(organisation_id=7, subject_type=" Vehicle "),
-    )
-    client.get_assets.assert_awaited_once_with(7)
-    send.assert_awaited_once()
+    result = await pull(integration, organisation_ids=[10])
+    assert result == {
+        "organisations": 1, "organisations_failed": [], "vehicles": 3, "vehicles_without_position": 1,
+        "positions_unchanged": 0, "observations_sent": 2,
+    }
     sent = send.await_args.kwargs
     assert sent["integration_id"] == INTEGRATION_ID
     assert [o["source"] for o in sent["observations"]] == ["1", "2"]
-    assert {o["subject_type"] for o in sent["observations"]} == {"vehicle"}
-    assert result == {
-        "records_fetched": 3, "records_skipped": 1, "observations_unchanged": 0, "observations_sent": 2,
-    }
-    assert state["pull_assets"]["last_seen"] == {
-        "1": "2026-02-20T10:15:30+00:00", "2": "2026-02-20T10:15:30+00:00",
-    }
+    assert sent["observations"][0]["subject_type"] == "vehicle"
+    assert set(state["no-source"]["last_seen"]) == {"1", "2"}
+    assert "run-lock" not in state
+    activity.assert_not_awaited()  # nothing to warn about: the completion event is the only log
 
 
 @pytest.mark.asyncio
-async def test_pull_assets_does_not_resend_unchanged_positions(integration, client, state, send):
-    config = PullAssetsConfig(organisation_id=7)
+async def test_pull_only_logs_completion(integration, client, state, send, activity):
+    await pull(integration, organisation_ids=[10])
+    events = [call.kwargs["event"].__class__.__name__ for call in activity.publish.await_args_list]
+    assert events == ["IntegrationActionComplete"]
+
+
+@pytest.mark.asyncio
+async def test_pull_does_not_resend_unchanged_positions(integration, client, state, send):
     client.get_assets.return_value = [asset(1), asset(2)]
-    await handlers.action_pull_assets(integration=integration, action_config=config)
+    await pull(integration, organisation_ids=[10])
     send.reset_mock()
-
-    client.get_assets.return_value = [asset(1), asset(2, connected="2026-02-20T10:30:00Z")]
-    result = await handlers.action_pull_assets(integration=integration, action_config=config)
-
+    client.get_assets.return_value = [asset(1), asset(2, connected="2026-12-16T17:30:00")]
+    result = await pull(integration, organisation_ids=[10])
     assert [o["source"] for o in send.await_args.kwargs["observations"]] == ["2"]
-    assert result["observations_unchanged"] == 1
+    assert result["positions_unchanged"] == 1
+
+
+@pytest.mark.asyncio
+async def test_pull_reads_every_organisation_the_account_sees_when_none_is_set(integration, client, state, send):
+    client.get_organisations.return_value = [{"id": 10}, {"id": 11}, {"id": 10}, {"id": "x"}]
+    client.get_assets.side_effect = lambda org_id: [asset(org_id * 100)]
+    result = await pull(integration)
+    assert sorted(c.args[0] for c in client.get_assets.await_args_list) == [10, 11]
+    assert result["observations_sent"] == 2
+
+
+@pytest.mark.asyncio
+async def test_pull_fails_with_a_clear_reason_when_the_account_sees_no_organisation(integration, client, state):
+    client.get_organisations.return_value = []
+    with pytest.raises(IntegrationConfigurationError, match="can't see any organisation"):
+        await pull(integration)
+
+
+@pytest.mark.asyncio
+async def test_pull_sends_the_other_organisations_when_one_fails_and_warns_once_a_day(
+    integration, client, state, send, activity
+):
+    def get_assets(org_id):
+        if org_id == 11:
+            raise TelematicsGuruAPIError("refused", status_code=403)
+        return [asset(1)]
+
+    client.get_assets.side_effect = get_assets
+    result = await pull(integration, organisation_ids=[10, 11])
+    assert result["observations_sent"] == 1
+    assert result["organisations_failed"] == [11]
+    title = activity.await_args.kwargs["title"]
+    assert title == "Telematics Guru didn't send vehicles for organisation 11 because the account can't see that organisation"
+
+    activity.reset_mock()
+    await pull(integration, organisation_ids=[10, 11])
+    activity.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_pull_fails_when_no_organisation_answers(integration, client, state, send):
+    client.get_assets.side_effect = TelematicsGuruServerError("down", status_code=503)
+    with pytest.raises(IntegrationBadResponseError) as excinfo:
+        await pull(integration, organisation_ids=[10])
+    assert excinfo.value.status_code == 503
+    send.assert_not_awaited()
+    assert "run-lock" not in state
+
+
+@pytest.mark.asyncio
+async def test_pull_retries_a_brief_outage(integration, client, state, send):
+    client.get_assets.side_effect = [TelematicsGuruServerError("down", status_code=502), [asset(1)]]
+    result = await pull(integration, organisation_ids=[10])
     assert result["observations_sent"] == 1
 
 
 @pytest.mark.asyncio
-async def test_pull_assets_sends_nothing_when_nothing_changed(integration, client, state, send):
-    config = PullAssetsConfig(organisation_id=7)
-    client.get_assets.return_value = [asset(1)]
-    await handlers.action_pull_assets(integration=integration, action_config=config)
-    send.reset_mock()
-    result = await handlers.action_pull_assets(integration=integration, action_config=config)
+async def test_pull_fails_as_an_auth_error_when_the_password_changed(integration, client, state, send):
+    client.authenticate.side_effect = TelematicsGuruAuthError("Invalid login credentials.")
+    with pytest.raises(IntegrationAuthError, match="Invalid login credentials"):
+        await pull(integration, organisation_ids=[10])
     send.assert_not_awaited()
-    assert result["observations_sent"] == 0
 
 
 @pytest.mark.asyncio
-async def test_pull_assets_sends_in_batches_and_keeps_state_of_sent_batches(
-    integration, client, state, send, mocker,
-):
-    mocker.patch.object(handlers, "OBSERVATION_BATCH_SIZE", 2)
-    client.get_assets.return_value = [asset(i) for i in range(5)]
-    send.side_effect = [None, RuntimeError("gundi unavailable")]
-    with pytest.raises(RuntimeError):
-        await handlers.action_pull_assets(integration=integration, action_config=PullAssetsConfig(organisation_id=7))
-    assert send.await_count == 2
-    assert set(state["pull_assets"]["last_seen"]) == {"0", "1"}
+async def test_pull_fails_as_an_auth_error_when_the_token_is_refused_midway(integration, client, state, send):
+    client.get_assets.side_effect = TelematicsGuruAuthError("token refused")
+    with pytest.raises(IntegrationAuthError):
+        await pull(integration, organisation_ids=[10, 11])
 
 
 @pytest.mark.asyncio
-async def test_pull_assets_retries_transient_errors(integration, client, state, send):
-    client.get_assets.side_effect = [TelematicsGuruServerError("HTTP 502"), [asset(1)]]
-    result = await handlers.action_pull_assets(
-        integration=integration, action_config=PullAssetsConfig(organisation_id=7),
-    )
-    assert client.get_assets.await_count == 2
-    assert result["observations_sent"] == 1
+async def test_pull_refuses_an_address_that_is_not_telematics_guru(integration, client, state):
+    integration.configurations[0].data = {**AUTH_DATA, "base_url": "https://evil.example.com"}
+    client.cls.side_effect = handlers.TelematicsGuruInvalidAddressError("not telematics guru")
+    with pytest.raises(IntegrationConfigurationError):
+        await pull(integration, organisation_ids=[10])
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error", [
-    TelematicsGuruAuthError("HTTP 401"), TelematicsGuruAPIError("HTTP 404", status_code=404),
-])
-async def test_pull_assets_logs_and_raises_permanent_errors_without_retrying(
-    integration, client, state, send, activity, error,
-):
-    client.get_assets.side_effect = error
-    with pytest.raises(type(error)):
-        await handlers.action_pull_assets(integration=integration, action_config=PullAssetsConfig(organisation_id=7))
-    assert client.get_assets.await_count == 1
-    send.assert_not_awaited()
-    logged = activity.await_args.kwargs
-    assert logged["level"] == handlers.LogLevel.ERROR
-    assert logged["action_id"] == "pull_assets"
-    assert "s3cret" not in str(logged)
-
-
-@pytest.mark.asyncio
-async def test_pull_assets_fails_clearly_without_auth_configuration(integration, client, state, send):
+async def test_pull_without_sign_in_settings(integration, client, state):
     integration.configurations = []
     with pytest.raises(ConfigurationNotFound):
-        await handlers.action_pull_assets(integration=integration, action_config=PullAssetsConfig(organisation_id=7))
+        await pull(integration)
 
 
 @pytest.mark.asyncio
-async def test_pull_tagged_asset_locations_uses_its_own_endpoint_and_state(integration, client, state, send):
-    client.get_tagged_asset_locations.return_value = [{
-        "assetId": 555, "name": "Generator tag", "latitude": -2.5, "longitude": 37.25,
-        "lastConnected": "2026-02-20T10:15:30Z", "batteryVoltage": 3.1,
-    }]
-    result = await handlers.action_pull_tagged_asset_locations(
-        integration=integration, action_config=PullTaggedLocationsConfig(organisation_id=7, subject_type="asset"),
-    )
-    client.get_tagged_asset_locations.assert_awaited_once_with(7)
+async def test_pull_skips_while_the_previous_run_is_going(integration, client, state, send):
+    state["run-lock"] = {"ttl": 600}
+    result = await pull(integration, organisation_ids=[10])
+    assert result == {"skipped": "The previous run was still going."}
     client.get_assets.assert_not_awaited()
-    [observation] = send.await_args.kwargs["observations"]
-    assert observation["source"] == "555"
-    assert observation["additional"] == {"battery_voltage": 3.1}
-    assert result["observations_sent"] == 1
-    assert list(state) == ["pull_tagged_asset_locations"]
+    assert "run-lock" in state  # still the other run's
 
 
 @pytest.mark.asyncio
-async def test_push_reading_captures_the_reading(integration, client):
-    data = AssetReadingPayload(assetId=9, timeUtc="2026-02-20T10:00:00Z", odometerReadingMeters=1500)
-    result = await handlers.action_push_reading(
-        integration=integration, action_config=PushReadingActionConfig(), data=data, metadata={},
-    )
-    client.capture_reading.assert_awaited_once_with(
-        9, {"assetId": 9, "timeUtc": "2026-02-20T10:00:00Z", "odometerReadingMeters": 1500},
-    )
-    assert result == {"asset_id": 9, "readings_captured": 1}
+async def test_pull_sends_in_batches_and_saves_after_each(integration, client, state, send, mocker):
+    mocker.patch.object(handlers, "OBSERVATION_BATCH_SIZE", 2)
+    client.get_assets.return_value = [asset(i) for i in range(5)]
+    send.side_effect = [None, RuntimeError("gundi down")]
+    with pytest.raises(RuntimeError):
+        await pull(integration, organisation_ids=[10])
+    assert send.await_count == 2
+    assert len(state["no-source"]["last_seen"]) == 2
+    assert "run-lock" not in state
 
 
-def test_pull_config_rejects_blank_subject_type():
-    with pytest.raises(ValueError):
-        PullAssetsConfig(organisation_id=7, subject_type="  ")
-
-
-def test_auth_config_hides_secrets():
-    config = TelematicsGuruAuthConfig(**AUTH_DATA, otp="123456")
-    assert "s3cret" not in repr(config)
-    assert "123456" not in repr(config)
+@pytest.mark.asyncio
+async def test_pull_ignores_damaged_saved_state(integration, client, state, send):
+    state["no-source"] = {"last_seen": {"1": 12345, "2": None}}
+    client.get_assets.return_value = [asset(1)]
+    assert (await pull(integration, organisation_ids=[10]))["observations_sent"] == 1

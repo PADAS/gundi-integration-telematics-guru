@@ -1,12 +1,12 @@
-from typing import Optional
+from typing import List, Optional
 
 import pydantic
 
+from app.actions.client import DEFAULT_BASE_URL
 from app.actions.core import (
     AuthActionConfiguration,
     ExecutableActionMixin,
     PullActionConfiguration,
-    PushActionConfiguration,
 )
 from app.services.errors import ConfigurationNotFound
 from app.services.utils import (
@@ -16,42 +16,57 @@ from app.services.utils import (
     find_config_for_action,
 )
 
+# Without a subject type EarthRanger makes new subjects rangers; Telematics Guru tracks vehicles.
+DEFAULT_SUBJECT_TYPE = "vehicle"
+SUBJECT_TYPE_MAX_LENGTH = 40  # EarthRanger's SubjectSubType.value
+
 
 class TelematicsGuruAuthConfig(AuthActionConfiguration, ExecutableActionMixin):
     username: str = FieldWithUIOptions(
         ...,
         title="Username",
-        description="Username of the Telematics Guru account.",
+        description="The username (usually an email address) of the Telematics Guru account that sees the vehicles.",
     )
     password: pydantic.SecretStr = FieldWithUIOptions(
         ...,
         format="password",
         title="Password",
-        description="Password of the Telematics Guru account.",
+        description="The password of the Telematics Guru account.",
         ui_options=UIOptions(widget="password"),
     )
     base_url: Optional[str] = FieldWithUIOptions(
-        None,
-        title="API base URL",
+        DEFAULT_BASE_URL,
+        title="API address",
         description=(
-            "Telematics Guru API server for your region, e.g. "
-            "https://api-emea04.telematics.guru. Leave empty to use the default."
+            "The Telematics Guru server the account is on, for example https://api-emea04.telematics.guru. "
+            f"Leave it as {DEFAULT_BASE_URL} unless the tracking company gave you another one."
         ),
-    )
-    # TODO: a one-time password expires in seconds, so a stored value only
-    # works for a manual "test credentials" run. Decide whether accounts with
-    # two-factor authentication are supported, and remove this field if not.
-    otp: Optional[pydantic.SecretStr] = FieldWithUIOptions(
-        None,
-        format="password",
-        title="One-time password",
-        description="Only for accounts with two-factor authentication.",
-        ui_options=UIOptions(widget="password"),
     )
 
     ui_global_options = GlobalUISchemaOptions(
-        order=["username", "password", "base_url", "otp"],
+        order=["username", "password", "base_url"],
     )
+
+    @pydantic.validator("username")
+    def username_is_not_blank(cls, value: str) -> str:
+        # A username pasted with a space at either end would be refused as wrong credentials
+        if not value or not value.strip():
+            raise ValueError("the username must not be blank")
+        return value.strip()
+
+    @pydantic.validator("password")
+    def password_is_not_blank(cls, value: pydantic.SecretStr) -> pydantic.SecretStr:
+        if not value.get_secret_value():
+            raise ValueError("the password must not be blank")
+        return value
+
+    @pydantic.validator("base_url", pre=True, always=True)
+    def blank_base_url_is_the_default(cls, value):
+        # The portal saves a cleared field as "". Whether the address can be
+        # used is checked when it is, so the sign-in check can say what's wrong.
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return DEFAULT_BASE_URL
+        return value.strip() if isinstance(value, str) else value
 
 
 def get_auth_config(integration) -> TelematicsGuruAuthConfig:
@@ -61,53 +76,60 @@ def get_auth_config(integration) -> TelematicsGuruAuthConfig:
     )
     if not auth_config:
         raise ConfigurationNotFound(
-            f"Authentication settings for integration {str(integration.id)} "
-            "are missing. Please fix the integration setup in the portal."
+            f"The sign-in settings of connection {integration.id} are missing. "
+            "Add the Telematics Guru username and password in the portal."
         )
     return TelematicsGuruAuthConfig.parse_obj(auth_config.data)
 
 
-class _OrganisationPullConfig(PullActionConfiguration):
-    organisation_id: int = FieldWithUIOptions(
-        ...,
-        title="Organisation ID",
-        description="ID of the Telematics Guru organisation to read from.",
+class PullAssetsConfig(PullActionConfiguration):
+    organisation_ids: Optional[List[int]] = FieldWithUIOptions(
+        None,
+        title="Organisation IDs",
+        description=(
+            "The Telematics Guru organisations to get vehicles from. Leave it empty to get vehicles from every "
+            "organisation the account can see. The sign-in check lists them with their IDs."
+        ),
     )
-    subject_type: str = FieldWithUIOptions(
-        "vehicle",
-        title="Subject type",
-        description="EarthRanger subject type given to the tracked assets.",
+    subject_type: Optional[str] = FieldWithUIOptions(
+        DEFAULT_SUBJECT_TYPE,
+        title="Subject subtype",
+        max_length=SUBJECT_TYPE_MAX_LENGTH,
+        description=(
+            "The EarthRanger subject subtype given to vehicles seen for the first time, for example car or truck. "
+            f"Leave it empty to use {DEFAULT_SUBJECT_TYPE}. Vehicles already in EarthRanger keep their subtype."
+        ),
     )
 
     ui_global_options = GlobalUISchemaOptions(
-        order=["organisation_id", "subject_type"],
+        order=["run_on_schedule", "organisation_ids", "subject_type"],
     )
 
-    @pydantic.validator("subject_type")
-    def normalize_subject_type(cls, value):
-        value = (value or "").strip().lower()
-        if not value:
-            raise ValueError("Subject type cannot be empty")
-        return value
+    @pydantic.validator("organisation_ids", pre=True, always=True)
+    def organisation_ids_are_unique(cls, value):
+        if value in (None, "", []):
+            return None
+        if isinstance(value, (int, str)):
+            value = [value]
+        ids = []
+        for item in value:
+            if isinstance(item, bool):
+                raise ValueError("organisation IDs must be whole numbers")
+            try:
+                number = int(str(item).strip())
+            except ValueError:
+                raise ValueError("organisation IDs must be whole numbers")
+            if number <= 0:
+                raise ValueError("organisation IDs must be positive")
+            if number not in ids:
+                ids.append(number)
+        return ids or None
 
-
-class PullAssetsConfig(_OrganisationPullConfig):
-    """Latest position of every asset in the organisation."""
-
-
-class PullTaggedLocationsConfig(_OrganisationPullConfig):
-    """Latest position of every tagged (Bluetooth) asset in the organisation."""
-
-
-class PushReadingActionConfig(PushActionConfiguration):
-    """No settings: the asset and the reading arrive in the pushed data."""
-
-
-class AssetReadingPayload(pydantic.BaseModel):
-    """An odometer or run-hour reading (Telematics Guru AssetReading)."""
-
-    assetId: int
-    timeUtc: str
-    odometerReadingMeters: Optional[int] = None
-    runHourReadingSeconds: Optional[int] = None
-    createdUserId: Optional[int] = None
+    @pydantic.validator("subject_type", pre=True, always=True)
+    def blank_subject_type_is_the_default(cls, value):
+        # The portal saves a cleared field as "". EarthRanger's subtype values
+        # are lowercase slugs, and it creates a missing one from the exact
+        # value, so "Truck" would make a separate, unconfigured subtype.
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return DEFAULT_SUBJECT_TYPE
+        return value.strip().lower() if isinstance(value, str) else value

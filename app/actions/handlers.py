@@ -1,41 +1,55 @@
+import asyncio
 import logging
-from typing import Awaitable, Callable, List
+from typing import Dict, List, Optional
 
 import stamina
 from gundi_core.events import LogLevel
 from gundi_core.schemas.v2 import Integration
 
-from app.actions.configurations import (
-    AssetReadingPayload,
-    PullAssetsConfig,
-    PullTaggedLocationsConfig,
-    PushReadingActionConfig,
-    TelematicsGuruAuthConfig,
-    get_auth_config,
+from app import settings
+from app.actions.client import (
+    TRANSIENT_ERRORS,
+    TelematicsGuruAPIError,
+    TelematicsGuruAuthError,
+    TelematicsGuruBadResponseError,
+    TelematicsGuruClient,
+    TelematicsGuruConnectionError,
+    TelematicsGuruError,
+    TelematicsGuruInvalidAddressError,
+    TelematicsGuruRateLimitError,
+    TelematicsGuruServerError,
 )
+from app.actions.configurations import PullAssetsConfig, TelematicsGuruAuthConfig, get_auth_config
+from app.actions.core import action_description, action_title
+from app.actions.transformers import filter_new_observations, transform_assets
 from app.services.action_scheduler import crontab_schedule
 from app.services.activity_logger import activity_logger, log_action_activity
-from app.services.client import (
-    TRANSIENT_ERRORS,
-    TelematicsGuruAuthError,
-    TelematicsGuruClient,
+from app.services.errors import (
+    IntegrationAuthError,
+    IntegrationBadResponseError,
+    IntegrationConfigurationError,
+    IntegrationConnectionError,
+    IntegrationError,
+    IntegrationRateLimitError,
 )
 from app.services.gundi import send_observations_to_gundi
 from app.services.state import IntegrationStateManager
-from app.services.transformers import (
-    filter_new_observations,
-    transform_assets,
-    transform_tagged_locations,
-)
-from app.settings.integration import TELEMATICS_GURU_API_BASE_URL
 
 logger = logging.getLogger(__name__)
 
+PULL_ASSETS_ACTION_ID = "pull_assets"
 OBSERVATION_BATCH_SIZE = 200
-RETRY_ATTEMPTS = 4
+RETRY_ATTEMPTS = 3
 RETRY_WAIT_INITIAL_SECONDS = 2.0
-RETRY_WAIT_MAX_SECONDS = 30.0
-RETRY_WAIT_JITTER_SECONDS = 2.0
+RETRY_WAIT_MAX_SECONDS = 15.0
+RETRY_WAIT_JITTER_SECONDS = 1.0
+# Organisations are read a few at a time, so one slow one doesn't hold the rest
+ORGANISATION_CONCURRENCY = 4
+# State keys (source ids) next to the default one, which holds last_seen
+RUN_LOCK_SOURCE_ID = "run-lock"
+WARNING_SOURCE_ID = "warned-organisations"
+# A warning about the same organisations is logged at most this often
+WARN_EVERY_SECONDS = 24 * 3600
 
 state_manager = IntegrationStateManager()
 
@@ -43,14 +57,13 @@ state_manager = IntegrationStateManager()
 def _build_client(auth_config: TelematicsGuruAuthConfig) -> TelematicsGuruClient:
     """The only place the Gundi config meets the client: unpack to plain values."""
     return TelematicsGuruClient(
-        base_url=(auth_config.base_url or "").strip() or TELEMATICS_GURU_API_BASE_URL,
+        base_url=auth_config.base_url,
         username=auth_config.username,
         password=auth_config.password.get_secret_value(),
-        otp=auth_config.otp.get_secret_value() if auth_config.otp else None,
     )
 
 
-async def _with_retries(call: Callable[[], Awaitable]):
+async def _with_retries(call):
     """Retry a client call on the provider's transient failures only.
     `async for` matters: stamina's plain `for` backs off with time.sleep."""
     async for attempt in stamina.retry_context(
@@ -64,117 +77,226 @@ async def _with_retries(call: Callable[[], Awaitable]):
             return await call()
 
 
+def _as_integration_error(error: TelematicsGuruError) -> IntegrationError:
+    """The template's error type for a client error, so the portal shows the
+    right category and Pub/Sub retries only what may pass."""
+    if isinstance(error, TelematicsGuruInvalidAddressError):
+        return IntegrationConfigurationError(str(error))
+    if isinstance(error, TelematicsGuruAuthError):
+        return IntegrationAuthError(f"Telematics Guru didn't accept the sign-in: {error}")
+    if isinstance(error, TelematicsGuruRateLimitError):
+        return IntegrationRateLimitError(str(error), status_code=429)
+    if isinstance(error, TelematicsGuruServerError):
+        return IntegrationBadResponseError(str(error), status_code=error.status_code)
+    if isinstance(error, TelematicsGuruConnectionError):
+        return IntegrationConnectionError(str(error))
+    if isinstance(error, TelematicsGuruAPIError):
+        return IntegrationBadResponseError(str(error), status_code=error.status_code)
+    if isinstance(error, TelematicsGuruBadResponseError):
+        return IntegrationBadResponseError(str(error))
+    return IntegrationError(str(error))
+
+
+# Sign-in check
+
+@action_title("Check Telematics Guru sign-in")
+@action_description(
+    "Signs in to Telematics Guru with the username and password and lists the organisations the account can see."
+)
 async def action_auth(integration: Integration, action_config: TelematicsGuruAuthConfig):
-    """Check the credentials by asking Telematics Guru for a token."""
-    async with _build_client(action_config) as client:
-        try:
-            await client.test_connection()
-        except TelematicsGuruAuthError as e:
-            # Wrong credentials are an answer, not a failure of the action.
-            return {"valid_credentials": False, "message": str(e)}
-    return {"valid_credentials": True}
+    """Check the credentials for the portal's connection test. Writes nothing.
 
-
-async def _pull_latest_positions(
-    integration: Integration, action_id: str, action_config, fetch, transform,
-):
-    """Shared flow of the two pull actions: fetch each asset's latest position,
-    transform, drop what was already sent, send, and remember what was sent."""
-    integration_id = str(integration.id)
-
-    # 1. Credentials
-    auth_config = get_auth_config(integration)
-
-    # 2. What was sent before: source -> recorded_at of its last observation
-    state = await state_manager.get_state(integration_id=integration_id, action_id=action_id) or {}
-    last_seen = state.get("last_seen") or {}
-
-    # 3. Fetch
+    Wrong credentials or a wrong address are an answer (valid_credentials is
+    false). Telematics Guru being down or not answering is not: the action
+    fails with that reason, so the portal doesn't call good credentials bad.
+    """
     try:
-        async with _build_client(auth_config) as client:
-            records = await _with_retries(lambda: fetch(client, action_config.organisation_id))
-    except Exception as e:
+        client = _build_client(action_config)
+    except TelematicsGuruInvalidAddressError as e:
+        return {"valid_credentials": False, "error": str(e)}
+    async with client:
+        try:
+            organisations = await _with_retries(client.get_organisations)
+        except TelematicsGuruAuthError as e:
+            return {"valid_credentials": False, "error": str(e)}
+        except TelematicsGuruError as e:
+            raise _as_integration_error(e) from e
+    return {
+        "valid_credentials": True,
+        "organisations": [
+            {"id": org.get("id"), "name": org.get("name")} for org in organisations if org.get("id") is not None
+        ],
+    }
+
+
+# Vehicle positions
+
+def _saved_last_seen(state) -> Dict[str, str]:
+    """last_seen from saved state, ignoring anything that isn't source -> time."""
+    last_seen = state.get("last_seen") if isinstance(state, dict) else None
+    if not isinstance(last_seen, dict):
+        return {}
+    return {str(k): v for k, v in last_seen.items() if isinstance(v, str)}
+
+
+async def _organisation_ids(client: TelematicsGuruClient, config: PullAssetsConfig) -> List[int]:
+    if config.organisation_ids:
+        return list(config.organisation_ids)
+    organisations = await _with_retries(client.get_organisations)
+    ids = []
+    for org in organisations:
+        org_id = org.get("id")
+        if isinstance(org_id, int) and not isinstance(org_id, bool) and org_id not in ids:
+            ids.append(org_id)
+    return ids
+
+
+async def _fetch_assets(client: TelematicsGuruClient, organisation_ids: List[int]):
+    """Assets from every organisation. One organisation failing doesn't stop
+    the others; a sign-in failure stops all of them, as it would fail them all."""
+    semaphore = asyncio.Semaphore(ORGANISATION_CONCURRENCY)
+
+    async def one(org_id):
+        async with semaphore:
+            try:
+                return org_id, await _with_retries(lambda: client.get_assets(org_id)), None
+            except TelematicsGuruError as e:
+                return org_id, [], e
+
+    # Sign in once before fanning out, so the organisations share the token
+    await _with_retries(client.authenticate)
+    results = await asyncio.gather(*(one(org_id) for org_id in organisation_ids))
+    for _, _, error in results:
+        if isinstance(error, TelematicsGuruAuthError):
+            raise error
+    assets, failures = [], {}
+    for org_id, org_assets, error in results:
+        if error is None:
+            assets.extend(org_assets)
+        else:
+            failures[org_id] = error
+    return assets, failures
+
+
+def _failure_reason(error: TelematicsGuruError) -> str:
+    if isinstance(error, TelematicsGuruAPIError) and error.status_code in (403, 404):
+        return "the account can't see that organisation"
+    return str(error).rstrip(".")
+
+
+async def _warn_about_failures(integration_id: str, failures: Dict[int, TelematicsGuruError], total: int):
+    """Log the organisations that failed, at most once a day for the same set,
+    so a run every few minutes doesn't fill the activity log."""
+    warned_key = f"{WARNING_SOURCE_ID}-{'-'.join(str(org_id) for org_id in sorted(failures))}"
+    try:
+        due = await state_manager.set_if_absent(
+            integration_id, PULL_ASSETS_ACTION_ID, ttl_seconds=WARN_EVERY_SECONDS, source_id=warned_key,
+        )
+    except Exception:
+        logger.exception("Couldn't check when integration %s last warned about organisations; warning now.",
+                         integration_id)
+        due = True
+    if not due:
+        return
+    reasons = {str(org_id): _failure_reason(error) for org_id, error in failures.items()}
+    if len(failures) == 1:
+        [(org_id, reason)] = reasons.items()
+        title = f"Telematics Guru didn't send vehicles for organisation {org_id} because {reason}"
+    else:
+        title = (f"Telematics Guru didn't send vehicles for {len(failures)} of {total} organisations; "
+                 "the other organisations' vehicles were sent")
+    logger.warning("%s (integration %s)", title, integration_id)
+    try:
         await log_action_activity(
             integration_id=integration_id,
-            action_id=action_id,
-            level=LogLevel.ERROR,
-            title="Failed to fetch data from Telematics Guru",
-            data={"error": f"{type(e).__name__}: {e}"},
-            config_data=action_config.dict(),
+            action_id=PULL_ASSETS_ACTION_ID,
+            level=LogLevel.WARNING,
+            title=title,
+            data={"organisations": reasons, "logged": "at most once a day while it keeps happening"},
         )
-        raise
+    except Exception:
+        # The warning is in the log above; failing to publish it must not fail the run
+        logger.exception("Couldn't publish a warning to the activity log (integration %s)", integration_id)
 
-    # 4. Transform, then keep only positions newer than the last one sent
-    observations = transform(records, action_config.subject_type)
+
+async def _pull_assets(integration_id: str, auth_config: TelematicsGuruAuthConfig, config: PullAssetsConfig):
+    try:
+        client = _build_client(auth_config)
+    except TelematicsGuruInvalidAddressError as e:
+        raise _as_integration_error(e) from e
+    async with client:
+        try:
+            organisation_ids = await _organisation_ids(client, config)
+            if not organisation_ids:
+                raise IntegrationConfigurationError(
+                    "The Telematics Guru account can't see any organisation, so there were no vehicles to get."
+                )
+            assets, failures = await _fetch_assets(client, organisation_ids)
+        except TelematicsGuruError as e:
+            raise _as_integration_error(e) from e
+
+    if failures and len(failures) == len(organisation_ids):
+        # Nothing came through: fail the run with the reason, so it's retried and shows as an error
+        org_id, error = next(iter(failures.items()))
+        if len(failures) == 1:
+            raise _as_integration_error(error) from error
+        raise IntegrationBadResponseError(
+            f"Telematics Guru didn't send vehicles for any of the {len(failures)} organisations. "
+            f"Organisation {org_id}: {_failure_reason(error)}."
+        ) from error
+
+    observations, skipped = transform_assets(assets, config.subject_type)
+    state = await state_manager.get_state(integration_id=integration_id, action_id=PULL_ASSETS_ACTION_ID)
+    last_seen = _saved_last_seen(state)
     new_observations = filter_new_observations(observations, last_seen)
 
-    # 5. Send, and 6. update the state after each batch so a failure midway
-    # does not resend the batches that already went through.
+    # Save after each batch so a failure midway doesn't resend what went through
     sent = 0
     for start in range(0, len(new_observations), OBSERVATION_BATCH_SIZE):
-        batch: List[dict] = new_observations[start:start + OBSERVATION_BATCH_SIZE]
+        batch = new_observations[start:start + OBSERVATION_BATCH_SIZE]
         await send_observations_to_gundi(observations=batch, integration_id=integration_id)
         last_seen.update({o["source"]: o["recorded_at"] for o in batch})
         await state_manager.set_state(
-            integration_id=integration_id, action_id=action_id, state={"last_seen": last_seen},
+            integration_id=integration_id, action_id=PULL_ASSETS_ACTION_ID, state={"last_seen": last_seen},
         )
         sent += len(batch)
 
-    # 7. Summary
-    result = {
-        "records_fetched": len(records),
-        "records_skipped": len(records) - len(observations),
-        "observations_unchanged": len(observations) - len(new_observations),
+    if failures:
+        await _warn_about_failures(integration_id, failures, len(organisation_ids))
+
+    return {
+        "organisations": len(organisation_ids),
+        "organisations_failed": sorted(failures),
+        "vehicles": len(assets),
+        "vehicles_without_position": skipped,
+        "positions_unchanged": len(observations) - len(new_observations),
         "observations_sent": sent,
     }
-    await log_action_activity(
-        integration_id=integration_id,
-        action_id=action_id,
-        level=LogLevel.INFO,
-        title=f"Sent {sent} observations to Gundi",
-        data=result,
-        config_data=action_config.dict(),
-    )
-    return result
 
 
-# TODO: adjust both schedules to how often the trackers report.
-@crontab_schedule("*/15 * * * *")
-@activity_logger()
+@action_title("Get vehicle positions")
+@action_description(
+    "Every 2 minutes, gets each vehicle's latest position from Telematics Guru and sends the ones that changed "
+    "to Gundi."
+)
+@crontab_schedule("*/2 * * * *")
+@activity_logger(on_start=False)
 async def action_pull_assets(integration: Integration, action_config: PullAssetsConfig):
-    """Send the latest position of every asset in the organisation to Gundi."""
-    return await _pull_latest_positions(
-        integration, "pull_assets", action_config,
-        fetch=lambda client, organisation_id: client.get_assets(organisation_id),
-        transform=transform_assets,
-    )
-
-
-@crontab_schedule("*/15 * * * *")
-@activity_logger()
-async def action_pull_tagged_asset_locations(
-    integration: Integration, action_config: PullTaggedLocationsConfig
-):
-    """Send the latest position of every tagged asset in the organisation to Gundi."""
-    return await _pull_latest_positions(
-        integration, "pull_tagged_asset_locations", action_config,
-        fetch=lambda client, organisation_id: client.get_tagged_asset_locations(organisation_id),
-        transform=transform_tagged_locations,
-    )
-
-
-@activity_logger()
-async def action_push_reading(
-    integration: Integration,
-    action_config: PushReadingActionConfig,
-    data: AssetReadingPayload,
-    metadata: dict = None,
-):
-    """Record an odometer or run-hour reading for an asset in Telematics Guru."""
-    # TODO: this takes Telematics Guru's own AssetReading shape. Decide what
-    # Gundi sends here (which route and data type) and map from that instead.
+    """Send the latest position of every vehicle in the chosen organisations to Gundi, as Gundi v1 did."""
+    integration_id = str(integration.id)
     auth_config = get_auth_config(integration)
-    payload = data.dict(exclude_none=True)
-    async with _build_client(auth_config) as client:
-        readings = await _with_retries(lambda: client.capture_reading(data.assetId, payload))
-    return {"asset_id": data.assetId, "readings_captured": len(readings) or 1}
+    # Runs every 2 minutes: if the previous one is still going, let it finish
+    lock_ttl = settings.MAX_ACTION_EXECUTION_TIME + 60
+    if not await state_manager.set_if_absent(
+        integration_id, PULL_ASSETS_ACTION_ID, ttl_seconds=lock_ttl, source_id=RUN_LOCK_SOURCE_ID,
+    ):
+        logger.info("A previous run for integration %s is still going; skipping this one.", integration_id)
+        return {"skipped": "The previous run was still going."}
+    try:
+        return await _pull_assets(integration_id, auth_config, action_config)
+    finally:
+        try:
+            await state_manager.delete_state(integration_id, PULL_ASSETS_ACTION_ID, source_id=RUN_LOCK_SOURCE_ID)
+        except Exception:
+            logger.exception("Couldn't release the run lock for integration %s; it expires on its own.",
+                             integration_id)
