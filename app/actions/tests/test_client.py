@@ -101,6 +101,31 @@ async def test_rejected_credentials_raise_auth_error(status):
 
 
 @pytest.mark.asyncio
+async def test_wrong_password_answered_with_400_raises_auth_error():
+    body = {"error": "invalid_credentials", "error_description": "Invalid login credentials."}
+    client, _ = make_client(lambda request: httpx.Response(400, json=body))
+    async with client:
+        with pytest.raises(TelematicsGuruAuthError, match="Invalid login credentials."):
+            await client.test_connection()
+
+
+@pytest.mark.asyncio
+async def test_400_on_sign_in_without_description_still_raises_auth_error():
+    client, _ = make_client(lambda request: httpx.Response(400, text="Bad Request"))
+    async with client:
+        with pytest.raises(TelematicsGuruAuthError, match="didn't accept"):
+            await client.test_connection()
+
+
+@pytest.mark.asyncio
+async def test_400_on_data_calls_stays_an_api_error():
+    client, _ = make_client(api(httpx.Response(400)))
+    async with client:
+        with pytest.raises(TelematicsGuruAPIError):
+            await client.get_assets(7)
+
+
+@pytest.mark.asyncio
 async def test_authenticate_without_token_raises_auth_error():
     client, _ = make_client(lambda request: httpx.Response(200, json={}))
     async with client:
