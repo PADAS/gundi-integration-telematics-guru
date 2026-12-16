@@ -113,7 +113,8 @@ class PullAssetsConfig(PullActionConfiguration):
     def keep_the_earlier_single_organisation(cls, values):
         # Earlier versions saved one organisation as organisation_id. Keep that
         # scope until organisation_ids is saved, even empty, from the portal.
-        if isinstance(values, dict) and "organisation_ids" not in values and values.get("organisation_id"):
+        # By key, not value: a saved 0 must be refused, not read as "every organisation"
+        if isinstance(values, dict) and "organisation_ids" not in values and "organisation_id" in values:
             values = {**values, "organisation_ids": [values["organisation_id"]]}
         return values
 

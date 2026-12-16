@@ -149,6 +149,9 @@ def test_organisation_ids_must_be_positive_numbers(value):
 
 def test_earlier_single_organisation_setting_keeps_its_scope():
     assert PullAssetsConfig(organisation_id=4317).organisation_ids == [4317]
+    # An earlier 0 is refused, never read as "every organisation"
+    with pytest.raises(pydantic.ValidationError):
+        PullAssetsConfig(organisation_id=0)
     # Saved from the portal, even empty, the new field wins
     assert PullAssetsConfig(organisation_id=4317, organisation_ids=[]).organisation_ids is None
     assert PullAssetsConfig(organisation_id=4317, organisation_ids=[5]).organisation_ids == [5]
@@ -182,9 +185,35 @@ async def test_auth_reports_valid_credentials_and_organisations(integration, cli
 
 @pytest.mark.asyncio
 async def test_auth_reports_invalid_credentials(integration, client):
-    client.get_organisations.side_effect = TelematicsGuruAuthError("Invalid login credentials.")
+    client.authenticate.side_effect = TelematicsGuruAuthError("Invalid login credentials.")
     result = await handlers.action_auth(integration=integration, action_config=TelematicsGuruAuthConfig(**AUTH_DATA))
     assert result == {"valid_credentials": False, "error": "Invalid login credentials."}
+
+
+@pytest.mark.asyncio
+async def test_auth_does_not_call_accepted_credentials_invalid_when_the_token_is_then_refused(integration, client):
+    client.get_organisations.side_effect = TelematicsGuruAuthError("Telematics Guru didn't accept the sign-in token.")
+    with pytest.raises(IntegrationBadResponseError) as excinfo:
+        await handlers.action_auth(integration=integration, action_config=TelematicsGuruAuthConfig(**AUTH_DATA))
+    assert excinfo.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_auth_has_one_deadline_for_the_whole_check(integration, client, mocker):
+    mocker.patch.object(handlers, "AUTH_CHECK_TIMEOUT_SECONDS", 0.05)
+
+    async def slow():
+        await asyncio.sleep(0.04)
+        return "token"
+
+    async def slow_organisations():
+        await asyncio.sleep(0.04)
+        return [{"id": 1}]
+
+    client.authenticate.side_effect = slow
+    client.get_organisations.side_effect = slow_organisations
+    with pytest.raises(IntegrationConnectionError, match="in time"):
+        await handlers.action_auth(integration=integration, action_config=TelematicsGuruAuthConfig(**AUTH_DATA))
 
 
 @pytest.mark.asyncio

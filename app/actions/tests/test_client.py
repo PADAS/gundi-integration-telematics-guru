@@ -109,6 +109,16 @@ async def test_rejected_sign_in_raises_auth_error_in_the_connectors_own_words(st
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("token", ["has space", "line\nbreak", "naïve"])
+async def test_a_token_that_cant_go_in_a_header_is_a_bad_response(token):
+    client, _ = make_client(lambda request: httpx.Response(200, json={"access_token": token, "expires_in": 3600}))
+    async with client:
+        with pytest.raises(TelematicsGuruBadResponseError) as excinfo:
+            await client.test_connection()
+    assert token not in str(excinfo.value)
+
+
+@pytest.mark.asyncio
 async def test_rejected_sign_in_without_reason_still_raises_auth_error():
     client, _ = make_client(lambda request: httpx.Response(400, text="Bad Request"))
     async with client:

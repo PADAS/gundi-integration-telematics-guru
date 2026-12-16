@@ -4,6 +4,7 @@ This module has no Gundi or template imports on purpose: it takes plain
 values, returns the API's JSON, and raises its own exceptions. Retries and
 backoff belong to the caller (see app/actions/handlers.py).
 """
+import re
 import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
@@ -89,6 +90,10 @@ def normalize_base_url(value: Optional[str]) -> str:
             "and ending in .telematics.guru, for example https://api-emea04.telematics.guru."
         )
     return f"https://{host}" + (f":{port}" if port else "")
+
+
+# Printable ASCII without spaces: what fits in an Authorization header
+_TOKEN = re.compile(r"[\x21-\x7e]+")
 
 
 def _error_description(response: httpx.Response) -> Optional[str]:
@@ -199,6 +204,9 @@ class TelematicsGuruClient:
         token = data.get("access_token") if isinstance(data, dict) else None
         if not isinstance(token, str) or not token:
             raise TelematicsGuruBadResponseError("Telematics Guru answered the sign-in without a token.")
+        if not _TOKEN.fullmatch(token):
+            # It couldn't go in a header, and the header error could quote it
+            raise TelematicsGuruBadResponseError("Telematics Guru answered the sign-in with a token it can't use.")
         lifetime = data.get("expires_in")
         if isinstance(lifetime, bool) or not isinstance(lifetime, (int, float)) or lifetime <= 0:
             lifetime = DEFAULT_TOKEN_LIFETIME_SECONDS

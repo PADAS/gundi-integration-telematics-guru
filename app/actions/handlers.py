@@ -122,11 +122,24 @@ async def action_auth(integration: Integration, action_config: TelematicsGuruAut
         return {"valid_credentials": False, "error": str(e)}
     async with client:
         try:
-            organisations = await client.get_organisations()
-        except TelematicsGuruAuthError as e:
-            return {"valid_credentials": False, "error": str(e)}
+            # One deadline for the whole check: the HTTP timeout applies to each step
+            return await asyncio.wait_for(_check_sign_in(client), timeout=AUTH_CHECK_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError as e:
+            raise IntegrationConnectionError("Telematics Guru didn't answer in time.") from e
         except TelematicsGuruError as e:
             raise _as_integration_error(e) from e
+
+
+async def _check_sign_in(client: TelematicsGuruClient) -> dict:
+    try:
+        await client.authenticate()
+    except TelematicsGuruAuthError as e:
+        return {"valid_credentials": False, "error": str(e)}
+    try:
+        organisations = await client.get_organisations()
+    except TelematicsGuruAuthError as e:
+        # The sign-in worked; Telematics Guru then refused its own token
+        raise IntegrationBadResponseError(str(e), status_code=401) from e
     return {
         "valid_credentials": True,
         "organisations": [

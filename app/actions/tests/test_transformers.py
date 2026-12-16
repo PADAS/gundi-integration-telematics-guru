@@ -101,6 +101,14 @@ def test_a_clock_slightly_ahead_is_kept():
     assert len(observations) == 1 and skipped == 0
 
 
+@pytest.mark.parametrize("override", [
+    {"lastConnectedUtc": "0001-01-01T00:00:00+05:00"},
+    {"lastLatitude": 10 ** 400},
+])
+def test_values_too_large_to_convert_are_skipped(override):
+    assert transform_assets([{**ASSET, **override}], "vehicle") == ([], 1)
+
+
 def test_bad_records_are_skipped_and_the_rest_kept():
     records = [ASSET, "garbage", None, {**ASSET, "id": 2, "lastLatitude": None}]
     observations, skipped = transform_assets(records, "vehicle")
